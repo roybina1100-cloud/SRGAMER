@@ -5,6 +5,7 @@ import com.example.R
 import com.example.data.local.LicenseKeySummary
 import com.example.data.local.SandboxConfig
 import com.example.security.VaultCipher
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
@@ -24,65 +25,84 @@ import kotlinx.coroutines.tasks.await
 
 /**
  * Encrypted Firebase Firestore synchronization repository for license keys and sandbox configuration.
- * All operations require an authenticated Google Sign-In session.
+ * All cloud operations require Firebase initialization and an authenticated Google Sign-In session.
  */
-class FirestoreRepository(private val db: FirebaseFirestore) {
+class FirestoreRepository(
+    private val db: FirebaseFirestore?,
+    private val auth: FirebaseAuth? = runCatching { FirebaseAuth.getInstance() }.getOrNull()
+) {
 
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        db = runCatching {
+            val appCtx = context.applicationContext
+            if (FirebaseApp.getApps(appCtx).isNotEmpty()) {
+                FirebaseFirestore.getInstance(appCtx.getString(R.string.firestore_database_id))
+            } else {
+                null
+            }
+        }.getOrNull(),
+        auth = runCatching {
+            if (FirebaseApp.getApps(context.applicationContext).isNotEmpty()) {
+                FirebaseAuth.getInstance()
+            } else {
+                null
+            }
+        }.getOrNull()
     )
 
-    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
-
-    private fun currentUserIdOrNull(): String? =
-        auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+    private fun currentUserIdOrNull(): String? {
+        if (db == null || auth == null) return null
+        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+    }
 
     private fun requireUserId(): String =
         currentUserIdOrNull()
             ?: throw IllegalStateException("Google Sign-In required before accessing Firebase Firestore.")
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun observeLicenses(): Flow<List<LicenseKeySummary>> = callbackFlow {
-        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-            trySend(firebaseAuth.currentUser)
-        }
-        auth.addAuthStateListener(listener)
-        trySend(auth.currentUser)
-        awaitClose { auth.removeAuthStateListener(listener) }
-    }.flatMapLatest { user ->
-        if (user == null || user.uid.isBlank()) {
-            flowOf(emptyList())
-        } else {
-            val uid = user.uid
-            val isBootstrappedAdmin = user.email == ADMIN_BOOTSTRAP_EMAIL && user.isEmailVerified
-            val query = if (isBootstrappedAdmin) {
-                db.collection("licenses")
-            } else {
-                db.collection("licenses").whereEqualTo("ownerId", uid)
+    fun observeLicenses(): Flow<List<LicenseKeySummary>> {
+        val activeDb = db ?: return flowOf(emptyList())
+        val activeAuth = auth ?: return flowOf(emptyList())
+        return callbackFlow {
+            val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+                trySend(firebaseAuth.currentUser)
             }
-            val path = "licenses"
-            query.snapshots()
-                .map { snapshot ->
-                    snapshot.documents.mapNotNull { doc ->
-                        doc.toObject(
-                            FirestoreLicenseRecord::class.java,
-                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                        )?.toSummary()
-                    }.sortedByDescending { it.createdAtMs }
+            activeAuth.addAuthStateListener(listener)
+            trySend(activeAuth.currentUser)
+            awaitClose { activeAuth.removeAuthStateListener(listener) }
+        }.flatMapLatest { user ->
+            if (user == null || user.uid.isBlank()) {
+                flowOf(emptyList())
+            } else {
+                val uid = user.uid
+                val isBootstrappedAdmin = user.email == ADMIN_BOOTSTRAP_EMAIL && user.isEmailVerified
+                val query = if (isBootstrappedAdmin) {
+                    activeDb.collection("licenses")
+                } else {
+                    activeDb.collection("licenses").whereEqualTo("ownerId", uid)
                 }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                val path = "licenses"
+                query.snapshots()
+                    .map { snapshot ->
+                        snapshot.documents.mapNotNull { doc ->
+                            doc.toObject(
+                                FirestoreLicenseRecord::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )?.toSummary()
+                        }.sortedByDescending { it.createdAtMs }
                     }
-                    throw firestoreError ?: error
-                }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val exceptionToLog = firestoreError ?: (error as? Exception)
+                        if (exceptionToLog != null && activeAuth.currentUser?.uid == uid) {
+                            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                        }
+                        throw firestoreError ?: error
+                    }
+            }
         }
     }
 
@@ -94,7 +114,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         return try {
             requireUserId()
             require(keyCode.isNotBlank()) { "License key code cannot be blank" }
-            val doc = db.collection("licenses").document(keyCode).get().await()
+            val doc = db!!.collection("licenses").document(keyCode).get().await()
             val record = doc.toObject(
                 FirestoreLicenseRecord::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -152,7 +172,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            db.collection("licenses").document(keyCode).set(payload).await()
+            db!!.collection("licenses").document(keyCode).set(payload).await()
             Result.success(localSummary)
         } catch (e: CancellationException) {
             throw e
@@ -174,7 +194,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         val path = "licenses/$keyCode"
         return try {
             requireUserId()
-            db.collection("licenses").document(keyCode).update(
+            db!!.collection("licenses").document(keyCode).update(
                 mapOf(
                     "boundDevices" to boundDevices.distinct().take(1000),
                     "firstActivatedAtMs" to firstActivatedAtMs,
@@ -198,7 +218,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         val path = "licenses/$keyCode"
         return try {
             requireUserId()
-            db.collection("licenses").document(keyCode).update(
+            db!!.collection("licenses").document(keyCode).update(
                 mapOf(
                     "boundDevices" to emptyList<String>(),
                     "firstActivatedAtMs" to 0L,
@@ -223,7 +243,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         val path = "licenses/$keyCode"
         return try {
             requireUserId()
-            db.collection("licenses").document(keyCode).update(
+            db!!.collection("licenses").document(keyCode).update(
                 mapOf(
                     "revoked" to revoked,
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -245,7 +265,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         val path = "licenses/$keyCode"
         return try {
             requireUserId()
-            db.collection("licenses").document(keyCode).delete().await()
+            db!!.collection("licenses").document(keyCode).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -260,7 +280,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             ?: return Result.failure(IllegalStateException("Cloud sync not signed in"))
         val path = "users/$resolvedUid"
         return try {
-            val docRef = db.collection("users").document(resolvedUid)
+            val docRef = db!!.collection("users").document(resolvedUid)
             val existing = docRef.get().await()
             val validRegion = if (config.region.uppercase() == "BD") "BD" else "IND"
             val validProxyMode = when (config.proxyMode.uppercase()) {
@@ -323,7 +343,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             ?: return Result.failure(IllegalStateException("Cloud sync not signed in"))
         val path = "users/$resolvedUid"
         return try {
-            val doc = db.collection("users").document(resolvedUid).get().await()
+            val doc = db!!.collection("users").document(resolvedUid).get().await()
             if (!doc.exists()) return Result.success(null)
             val obj = doc.toObject(
                 FirestoreUserConfig::class.java,

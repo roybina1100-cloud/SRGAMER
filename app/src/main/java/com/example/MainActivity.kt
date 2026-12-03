@@ -38,13 +38,14 @@ import com.example.ui.signOutFromGoogle
 import com.example.ui.theme.SrTermHostTheme
 import com.example.viewmodel.MainViewModel
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOf
 
 internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { authState ->
@@ -71,20 +72,26 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun AppNavigation(activity: ComponentActivity) {
-    val auth = Firebase.auth
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val isFirebaseAvailable = remember(activity) { FirebaseApp.getApps(activity).isNotEmpty() }
+    val auth = remember(isFirebaseAvailable) {
+        if (isFirebaseAvailable) runCatching { Firebase.auth }.getOrNull() else null
+    }
+    val authFlow = remember(auth) { auth?.authStateFlow() ?: flowOf(null) }
+    val currentUser by authFlow.collectAsStateWithLifecycle(initialValue = auth?.currentUser)
     val scope = rememberCoroutineScope()
     val credentialManager = remember(activity) { CredentialManager.create(activity) }
 
     // Attempt silent Google session restore without blocking launch
-    LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = activity,
-            credentialManager = credentialManager,
-            onAuthSuccess = { /* authStateFlow updates automatically */ },
-            onUnauthenticated = { /* Run cleanly in direct no-signup guest/local mode */ },
-            scope = scope
-        )
+    LaunchedEffect(isFirebaseAvailable) {
+        if (isFirebaseAvailable) {
+            attemptAutoSignIn(
+                context = activity,
+                credentialManager = credentialManager,
+                onAuthSuccess = { /* authStateFlow updates automatically */ },
+                onUnauthenticated = { /* Run cleanly in direct no-signup guest/local mode */ },
+                scope = scope
+            )
+        }
     }
 
     HostScreenContent(
@@ -107,12 +114,9 @@ private fun HostScreenContent(
                 val app = checkNotNull(
                     this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                 )
-                val db = FirebaseFirestore.getInstance(
-                    app.getString(R.string.firestore_database_id)
-                )
                 MainViewModel(
                     appContext = app.applicationContext,
-                    firestoreRepo = FirestoreRepository(db),
+                    firestoreRepo = FirestoreRepository(app.applicationContext),
                     initialUserId = currentUser?.uid
                 )
             }
