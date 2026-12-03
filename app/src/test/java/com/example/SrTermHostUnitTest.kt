@@ -237,4 +237,90 @@ class SrTermHostUnitTest {
         assertTrue(String(indFields[74] as ByteArray).contains("com.garena.game.ffi"))
         assertEquals("1.763c4ba554933976", String(indFields[107] as ByteArray))
     }
+
+    @Test
+    fun homorTeaCbcAndActiveSkillFrameMatchProtocol() {
+        val key = ByteArray(16) { idx -> ((idx + 1) * 19).toByte() }
+        val raw = GarenaPacketCodec.buildHomorSkillPayload(
+            accountId = 19308563698L,
+            skillId = GarenaPacketCodec.SKILL_HOMOR,
+            tick = 7
+        )
+        val encoded = GarenaPacketCodec.homorTeaEncode(raw, key)
+        assertTrue(encoded.size >= 16)
+        assertEquals(0, encoded.size % 8)
+
+        val decoded = GarenaPacketCodec.homorTeaDecode(encoded, key)
+        assertArrayEquals(raw, decoded)
+
+        val frame = GarenaPacketCodec.buildHomorSkillPacket(
+            keyBytes = key,
+            msgKey = 0x6E,
+            orderId = 0x8001,
+            accountId = 19308563698L,
+            skillId = GarenaPacketCodec.SKILL_HOMOR,
+            tick = 7
+        )
+        assertEquals(0x6E.toByte(), frame[0])
+        assertEquals((GarenaPacketCodec.homorCrc7(frame, offset = 2) and 0x7F).toByte(), frame[1])
+
+        val k = key[0].toInt() and 0xFF
+        val kk = (k shl 8) or k
+        val decodedCmd = ((frame[3].toInt() and 0xFF) or ((frame[4].toInt() and 0xFF) shl 8)) xor kk
+        assertEquals(GarenaPacketCodec.CMD_USE_ACTIVE_SKILL, decodedCmd)
+
+        val newbieRoles = GarenaPacketCodec.buildGiveNewbieRolesPayload()
+        assertTrue(newbieRoles.isNotEmpty())
+        assertEquals(0, newbieRoles.size % 16)
+
+        val preset = GarenaPacketCodec.buildSelectPresetLoadoutPayload(GarenaPacketCodec.SKILL_HOMOR)
+        val presetFields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(preset))
+        assertEquals(1L, presetFields[11])
+    }
+
+    @Test
+    fun bypassFlagsAndSubScriptsAreExtractedAccurately() {
+        val sources = mapOf(
+            "custom_bypass.py" to """
+                import auto_deps
+                from homor_rudp import init_homor_roles
+                exec(open("br_engine.py").read())
+                subprocess.run(["python", "guest_generator.py"])
+                SAFE_PLAY_MODE = True
+                BYPASS_TIMING_JITTER = True
+                BYPASS_PACKET_JITTER = False
+                BYPASS_HELLO_DELAY = True
+                BYPASS_KA_JITTER = True
+                ENABLE_HTTP_PING = True
+                PING_URL = "https://custom.ping.example/Ping"
+                ENABLE_HOMOR_SKILL = True
+                SKILL_HOMOR = 5506
+                ANTI_AFK_MIN_INTERVAL = 2.0
+                ANTI_AFK_MAX_INTERVAL = 4.5
+                COOKIE = "datadome=custom_test_cookie"
+                USER_AGENT = "GarenaMSDK/4.0.44(Custom;Android 14;en;IND;app 1.134.21 2019121269;)"
+            """.trimIndent()
+        )
+        val overrides = VaultScriptRuntime.parseOverridesFromSources(sources)
+        assertTrue(overrides.safePlayMode)
+        assertTrue(overrides.bypassTimingJitter)
+        assertFalse(overrides.bypassPacketJitter)
+        assertTrue(overrides.bypassHelloDelay)
+        assertTrue(overrides.bypassKaJitter)
+        assertTrue(overrides.enableHttpPing)
+        assertEquals("https://custom.ping.example/Ping", overrides.pingUrl)
+        assertTrue(overrides.enableHomorSkill)
+        assertEquals(5506, overrides.homorSkillId)
+        assertEquals(2000L, overrides.antiAfkMinMs)
+        assertEquals(4500L, overrides.antiAfkMaxMs)
+        assertEquals("datadome=custom_test_cookie", overrides.customCookie)
+        assertTrue(overrides.customUserAgent.contains("GarenaMSDK/4.0.44"))
+
+        val refs = VaultScriptRuntime.extractReferencedVaultFiles(
+            scriptContent = sources.getValue("custom_bypass.py"),
+            availableFiles = listOf("auto_deps.py", "homor_rudp.py", "br_engine.py", "guest_generator.py", "custom_bypass.py"),
+            selfFileName = "custom_bypass.py"
+        )
+        assertEquals(listOf("auto_deps.py", "homor_rudp.py", "br_engine.py", "guest_generator.py"), refs)
+    }
 }

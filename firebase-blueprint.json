@@ -12,6 +12,9 @@
         "proxyMode": { "type": "string", "description": "Proxy routing mode (AUTO, CUSTOM, DIRECT)" },
         "customProxy": { "type": "string", "description": "Optional custom host:port proxy" },
         "autoFallback": { "type": "boolean", "description": "Fallback to verified pool when rate limited" },
+        "maintenanceEnabled": { "type": "boolean", "description": "Optional maintenance lock flag" },
+        "telegramChannelUrl": { "type": "string", "description": "Optional encrypted Telegram channel URL" },
+        "maintenanceMessage": { "type": "string", "description": "Optional encrypted maintenance notice" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on create" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
       },

@@ -351,6 +351,8 @@ fun AdminPanelDialog(
     issuedKeys: List<LicenseKeySummary>,
     vaultModules: List<VaultModuleInfo>,
     adminFileStatusMessage: String?,
+    cloudAccountLabel: String?,
+    isCloudSignedIn: Boolean,
     currentConfig: SandboxConfig,
     nowMs: Long,
     onGenerateKey: (maxDevices: Int, durationMinutes: Long, note: String) -> Unit,
@@ -365,6 +367,8 @@ fun AdminPanelDialog(
     onRunModule: (String) -> Unit,
     onRestoreDefaultFiles: () -> Unit,
     onSaveMaintenanceSettings: (enabled: Boolean, telegramUrl: String, message: String) -> Unit,
+    onConnectGoogle: () -> Unit,
+    onSignOut: () -> Unit,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -437,6 +441,74 @@ fun AdminPanelDialog(
                             contentDescription = stringResource(R.string.cd_close),
                             tint = TextSecondary
                         )
+                    }
+                }
+
+                // Cloud Sync status strip + optional Google Connect / Sign-Out
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = SurfaceConsole,
+                    border = BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isCloudSignedIn) {
+                            Text(
+                                text = "☁ Firebase Synced • ${cloudAccountLabel.orEmpty()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonGreen,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onSignOut)
+                                    .testTag("admin_sign_out_button"),
+                                shape = RoundedCornerShape(6.dp),
+                                color = PillRedBg,
+                                border = BorderStroke(1.dp, NeonRed.copy(alpha = 0.65f))
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.auth_sign_out),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NeonRed,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "☁ ${stringResource(R.string.auth_local_mode)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonAmber,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onConnectGoogle)
+                                    .testTag("admin_connect_google_button"),
+                                shape = RoundedCornerShape(6.dp),
+                                color = PillCyanBg,
+                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.7f))
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.auth_connect_google),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NeonCyan,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -820,7 +892,10 @@ private fun AdminVaultFilesTab(
                             )
                         }
                         if (mod.fileName.endsWith(".py", ignoreCase = true) ||
-                            mod.fileName.endsWith(".json", ignoreCase = true)
+                            mod.fileName.endsWith(".json", ignoreCase = true) ||
+                            mod.fileName.endsWith(".txt", ignoreCase = true) ||
+                            mod.fileName.endsWith(".cfg", ignoreCase = true) ||
+                            mod.fileName.endsWith(".ini", ignoreCase = true)
                         ) {
                             IconButton(
                                 onClick = { onRunModule(mod.fileName) },

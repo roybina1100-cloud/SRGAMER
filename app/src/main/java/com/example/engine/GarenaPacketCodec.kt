@@ -521,4 +521,225 @@ object GarenaPacketCodec {
 
     fun buildUdpAntiAfkPacket(udpKey: ByteArray): ByteArray =
         buildSvFrame(0x68, 104, 0, 0, byteArrayOf(0x01, 0x00), udpKey, encrypted = true)
+
+    // ==================== HOMOR RUDP (homor_rudp.py) ====================
+
+    const val CMD_USE_ACTIVE_SKILL = 248
+    const val SKILL_HOMOR = 5506
+
+    private const val HOMOR_TEA_DELTA = 0x9E3779B9L
+    private const val HOMOR_TEA_ROUNDS = 16
+    private const val MASK_32 = 0xFFFFFFFFL
+
+    private val HOMOR_CRC7_TABLE: IntArray by lazy {
+        IntArray(256) { b ->
+            var c = 0
+            for (i in 0 until 8) {
+                val top = ((c ushr 6) and 1) xor ((b ushr (7 - i)) and 1)
+                c = (c shl 1) and 0x7F
+                if (top != 0) c = c xor 0x09
+            }
+            c
+        }
+    }
+
+    fun homorCrc7(data: ByteArray, offset: Int = 0): Int {
+        var crc = 0
+        for (i in offset until data.size) {
+            crc = HOMOR_CRC7_TABLE[((crc shl 1) xor (data[i].toInt() and 0xFF)) and 0xFF]
+        }
+        return crc and 0x7F
+    }
+
+    private fun readU32LE(buf: ByteArray, offset: Int): Long {
+        return ((buf[offset].toLong() and 0xFFL)) or
+            ((buf[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((buf[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((buf[offset + 3].toLong() and 0xFFL) shl 24)
+    }
+
+    private fun writeU32LE(buf: ByteArray, offset: Int, value: Long) {
+        buf[offset] = (value and 0xFFL).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFFL).toByte()
+        buf[offset + 2] = ((value ushr 16) and 0xFFL).toByte()
+        buf[offset + 3] = ((value ushr 24) and 0xFFL).toByte()
+    }
+
+    private fun homorTeaEncBlock(v0Init: Long, v1Init: Long, k: LongArray): Pair<Long, Long> {
+        var s = 0L
+        var v0 = v0Init and MASK_32
+        var v1 = v1Init and MASK_32
+        repeat(HOMOR_TEA_ROUNDS) {
+            s = (s + HOMOR_TEA_DELTA) and MASK_32
+            val t0 = (((v1 shl 4) + k[0]) and MASK_32) xor ((v1 + s) and MASK_32) xor (((v1 ushr 5) + k[1]) and MASK_32)
+            v0 = (v0 + t0) and MASK_32
+            val t1 = (((v0 shl 4) + k[2]) and MASK_32) xor ((v0 + s) and MASK_32) xor (((v0 ushr 5) + k[3]) and MASK_32)
+            v1 = (v1 + t1) and MASK_32
+        }
+        return v0 to v1
+    }
+
+    private fun homorTeaDecBlock(v0Init: Long, v1Init: Long, k: LongArray): Pair<Long, Long> {
+        var s = (HOMOR_TEA_DELTA * HOMOR_TEA_ROUNDS) and MASK_32
+        var v0 = v0Init and MASK_32
+        var v1 = v1Init and MASK_32
+        repeat(HOMOR_TEA_ROUNDS) {
+            val t1 = (((v0 shl 4) + k[2]) and MASK_32) xor ((v0 + s) and MASK_32) xor (((v0 ushr 5) + k[3]) and MASK_32)
+            v1 = (v1 - t1) and MASK_32
+            val t0 = (((v1 shl 4) + k[0]) and MASK_32) xor ((v1 + s) and MASK_32) xor (((v1 ushr 5) + k[1]) and MASK_32)
+            v0 = (v0 - t0) and MASK_32
+            s = (s - HOMOR_TEA_DELTA) and MASK_32
+        }
+        return v0 to v1
+    }
+
+    fun homorTeaEncode(payload: ByteArray, keyBytes: ByteArray): ByteArray {
+        require(keyBytes.size == 16) { "homorTeaEncode requires a 16-byte key" }
+        val padLen = (8 - ((payload.size + 10) % 8)) % 8
+        val data = ByteArray(3 + padLen + payload.size + 7)
+        data[0] = padLen.toByte()
+        data[1] = 0
+        data[2] = 0
+        System.arraycopy(payload, 0, data, 3 + padLen, payload.size)
+
+        val k = longArrayOf(
+            readU32LE(keyBytes, 0),
+            readU32LE(keyBytes, 4),
+            readU32LE(keyBytes, 8),
+            readU32LE(keyBytes, 12)
+        )
+        val out = ByteArray(data.size)
+        val pi = ByteArray(8)
+        val pc = ByteArray(8)
+        val block = ByteArray(8)
+        val enc = ByteArray(8)
+
+        var i = 0
+        while (i < data.size) {
+            for (j in 0 until 8) {
+                block[j] = ((data[i + j].toInt() and 0xFF) xor (pc[j].toInt() and 0xFF)).toByte()
+            }
+            val (e0, e1) = homorTeaEncBlock(readU32LE(block, 0), readU32LE(block, 4), k)
+            writeU32LE(enc, 0, e0)
+            writeU32LE(enc, 4, e1)
+            for (j in 0 until 8) {
+                out[i + j] = ((enc[j].toInt() and 0xFF) xor (pi[j].toInt() and 0xFF)).toByte()
+            }
+            System.arraycopy(block, 0, pi, 0, 8)
+            System.arraycopy(out, i, pc, 0, 8)
+            i += 8
+        }
+        return out
+    }
+
+    fun homorTeaDecode(data: ByteArray, keyBytes: ByteArray): ByteArray? {
+        if (keyBytes.size != 16 || data.size < 8 || data.size % 8 != 0) return null
+        val k = longArrayOf(
+            readU32LE(keyBytes, 0),
+            readU32LE(keyBytes, 4),
+            readU32LE(keyBytes, 8),
+            readU32LE(keyBytes, 12)
+        )
+        val out = ByteArray(data.size)
+        val pi = ByteArray(8)
+        val pc = ByteArray(8)
+        val x = ByteArray(8)
+        val dec = ByteArray(8)
+
+        var i = 0
+        while (i < data.size) {
+            for (j in 0 until 8) {
+                x[j] = ((data[i + j].toInt() and 0xFF) xor (pi[j].toInt() and 0xFF)).toByte()
+            }
+            val (d0, d1) = homorTeaDecBlock(readU32LE(x, 0), readU32LE(x, 4), k)
+            writeU32LE(dec, 0, d0)
+            writeU32LE(dec, 4, d1)
+            for (j in 0 until 8) {
+                out[i + j] = ((dec[j].toInt() and 0xFF) xor (pc[j].toInt() and 0xFF)).toByte()
+            }
+            System.arraycopy(data, i, pc, 0, 8)
+            System.arraycopy(dec, 0, pi, 0, 8)
+            i += 8
+        }
+
+        if (out.size < 10) return null
+        for (j in 1..7) {
+            if (out[out.size - j] != 0.toByte()) return null
+        }
+        val padLen = out[0].toInt() and 0x07
+        val start = 3 + padLen
+        val end = out.size - 7
+        return if (start <= end) out.copyOfRange(start, end) else null
+    }
+
+    fun buildHomorSkillPayload(accountId: Long, skillId: Int = SKILL_HOMOR, tick: Int = 0): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(ProtoWireCodec.encodeVarint(accountId.coerceAtLeast(0L)))
+        out.write(ProtoWireCodec.encodeVarint(skillId.toLong().coerceAtLeast(0L)))
+        out.write(ProtoWireCodec.encodeVarint(tick.toLong().coerceAtLeast(0L)))
+        out.write(ByteArray(6))
+        return out.toByteArray()
+    }
+
+    fun buildHomorSkillPacket(
+        keyBytes: ByteArray,
+        msgKey: Int,
+        orderId: Int,
+        accountId: Long,
+        skillId: Int = SKILL_HOMOR,
+        tick: Int = 0
+    ): ByteArray {
+        val rawPayload = buildHomorSkillPayload(accountId, skillId, tick)
+        val encPayload = homorTeaEncode(rawPayload, keyBytes)
+        val k = keyBytes[0].toInt() and 0xFF
+        val kk = (k shl 8) or k
+        val plen = encPayload.size
+
+        val hdr = ByteArray(10)
+        hdr[0] = (msgKey and 0xFF).toByte()
+        hdr[1] = 0
+        hdr[2] = (1 xor k).toByte() // sendOption = 1
+        val cmdMasked = (CMD_USE_ACTIVE_SKILL xor kk) and 0xFFFF
+        hdr[3] = (cmdMasked and 0xFF).toByte()
+        hdr[4] = ((cmdMasked ushr 8) and 0xFF).toByte()
+        val orderMasked = ((orderId and 0xFFFF) xor kk) and 0xFFFF
+        hdr[5] = (orderMasked and 0xFF).toByte()
+        hdr[6] = ((orderMasked ushr 8) and 0xFF).toByte()
+        hdr[7] = (1 xor k).toByte() // flags = 1 (encrypted)
+        val lenMasked = ((plen and 0xFFFF) xor kk) and 0xFFFF
+        hdr[8] = (lenMasked and 0xFF).toByte()
+        hdr[9] = ((lenMasked ushr 8) and 0xFF).toByte()
+
+        val frame = ByteArray(hdr.size + encPayload.size)
+        System.arraycopy(hdr, 0, frame, 0, hdr.size)
+        System.arraycopy(encPayload, 0, frame, hdr.size, encPayload.size)
+        frame[1] = (homorCrc7(frame, offset = 2) and 0x7F).toByte()
+        return frame
+    }
+
+    fun buildGiveNewbieRolesPayload(): ByteArray =
+        CryptoUtils.encryptAesCbc(ProtoWireCodec.encodeFields(mapOf(1 to 1)))
+
+    fun buildSelectPresetLoadoutPayload(skillId: Int = SKILL_HOMOR): ByteArray {
+        val fields = mapOf<Int, Any>(
+            1 to mapOf(1 to 102000037),
+            2 to mapOf(
+                1 to 102000037,
+                2 to 50462976,
+                3 to 414929892933512066L,
+                4 to 0
+            ),
+            6 to mapOf(
+                1 to mapOf(
+                    1 to 1,
+                    2 to 102000037,
+                    3 to mapOf(1 to 3, 2 to skillId),
+                    6 to "PRESET 1",
+                    7 to 1
+                )
+            ),
+            11 to 1
+        )
+        return CryptoUtils.encryptAesCbc(ProtoWireCodec.encodeFields(fields))
+    }
 }

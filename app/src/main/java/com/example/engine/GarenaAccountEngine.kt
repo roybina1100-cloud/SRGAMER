@@ -237,6 +237,13 @@ class GarenaAccountEngine(
                         repository.saveTokenCacheEntry(refreshed)
                     }
                 }
+                if (hasNet && overrides.enableHomorSkill && updated.jwtToken.isNotBlank()) {
+                    val baseUrl = updated.serverUrl.ifBlank {
+                        if (updated.region.equals("IND", true)) "https://clientbp.freefireind.in"
+                        else "https://clientbp.ppmainecoonghj.com"
+                    }
+                    initHomorRoles(httpClient, baseUrl, updated.jwtToken, ver.releaseVersion, overrides)
+                }
                 if (hasNet && effectiveGuild.isNotBlank() && effectiveGuild != "0" && updated.jwtToken.isNotBlank()) {
                     sendRequestJoinClan(httpClient, updated.serverUrl, updated.jwtToken, effectiveGuild, ver.releaseVersion, overrides)
                 }
@@ -442,16 +449,19 @@ class GarenaAccountEngine(
                 )
 
                 try {
+                    val helloJitter = bypassHelloDelayMs(overrides)
+                    if (helloJitter > 0L) delay(helloJitter)
+
                     val leaderOut = leaderSocket.getOutputStream()
                     leaderOut.write(GarenaPacketCodec.createTeamPacket(ver.remoteVersion, region))
                     leaderOut.flush()
-                    delay(650)
+                    delay(bypassTimingJitterMs(650L, 250L, overrides))
 
                     for (peer in members.drop(1)) {
                         val pid = peer.accountId.toLongOrNull() ?: peer.uid.toLongOrNull() ?: continue
                         leaderOut.write(GarenaPacketCodec.invitePlayerPacket(pid, region))
                         leaderOut.flush()
-                        delay(200)
+                        delay(bypassTimingJitterMs(200L, 90L, overrides))
                     }
 
                     for ((peerBot, peerSock) in activeSockets.drop(1)) {
@@ -470,7 +480,7 @@ class GarenaAccountEngine(
 
                     updateSquad { it.copy(status = "BR SEARCH SENT • #$cycle") }
                     onLog(
-                        "⚔️ Squad #$squadNum [Cycle #$cycle] BR Squad Search dispatched (${members.size} bots)",
+                        "⚔️ Squad #$squadNum [Cycle #$cycle] BR Squad Search dispatched (${members.size} bots • Bypass:${if (overrides.safePlayMode) "ON" else "OFF"})",
                         LogSeverity.ACCENT
                     )
 
@@ -479,6 +489,7 @@ class GarenaAccountEngine(
                     val leaderIn = leaderSocket.getInputStream()
                     var elapsedMs = 0L
                     var matchDispatched = false
+                    var lastHttpPingAt = System.currentTimeMillis()
 
                     while (currentCoroutineContext().isActive && elapsedMs < 24_000L) {
                         val ka = GarenaPacketCodec.keepAlivePacket(region)
@@ -487,6 +498,13 @@ class GarenaAccountEngine(
                                 s.getOutputStream().write(ka)
                                 s.getOutputStream().flush()
                             }
+                        }
+
+                        if (hasNet && overrides.enableHttpPing &&
+                            (System.currentTimeMillis() - lastHttpPingAt) >= overrides.pingIntervalMs
+                        ) {
+                            lastHttpPingAt = System.currentTimeMillis()
+                            pingGarenaLoginServer(httpClient, ver.majorBase, ver.releaseVersion, overrides)
                         }
 
                         val frame = runCatching {
@@ -516,6 +534,7 @@ class GarenaAccountEngine(
                                         params = udpParams,
                                         region = region,
                                         matchNumber = leader.name,
+                                        overrides = overrides,
                                         onLog = onLog
                                     )
                                     if (matchDone) {
@@ -534,8 +553,9 @@ class GarenaAccountEngine(
                             }
                         }
 
-                        delay(overrides.startMatchIntervalMs.coerceIn(1200L, 4000L))
-                        elapsedMs += overrides.startMatchIntervalMs.coerceIn(1200L, 4000L)
+                        val kaWait = bypassKaJitterMs(overrides.startMatchIntervalMs.coerceIn(1200L, 4000L), overrides)
+                        delay(kaWait)
+                        elapsedMs += kaWait
                         runCatching {
                             leaderOut.write(GarenaPacketCodec.startTeamMatchPacket(leaderId, region))
                             leaderOut.flush()
@@ -557,7 +577,11 @@ class GarenaAccountEngine(
                     activeSockets.forEach { (_, s) -> runCatching { s.close() } }
                 }
             } else {
-                val pingOk = if (hasNet) pingGarenaLoginServer(httpClient, ver.majorBase, ver.releaseVersion) else false
+                val pingOk = if (hasNet && overrides.enableHttpPing) {
+                    pingGarenaLoginServer(httpClient, ver.majorBase, ver.releaseVersion, overrides)
+                } else {
+                    false
+                }
                 updateSquad {
                     it.copy(
                         status = if (pingOk) "HTTP HEARTBEAT • RELAY" else "RECONNECTING..."
@@ -571,11 +595,11 @@ class GarenaAccountEngine(
                     },
                     LogSeverity.WARNING
                 )
-                delay(4500L)
+                delay(bypassTimingJitterMs(4500L, 800L, overrides))
             }
 
             cycle++
-            delay(1200L)
+            delay(bypassTimingJitterMs(1200L, 450L, overrides))
         }
     }
 
@@ -643,6 +667,7 @@ class GarenaAccountEngine(
         params: UdpMatchParams,
         region: String,
         matchNumber: String,
+        overrides: VaultRuntimeOverrides,
         onLog: (String, LogSeverity) -> Unit
     ): Boolean {
         val parts = params.serverIpPort.split(":", limit = 2)
@@ -656,9 +681,18 @@ class GarenaAccountEngine(
                 udpSocket.soTimeout = 1500
                 val addr = InetAddress.getByName(ip)
 
+                val helloWait = bypassHelloDelayMs(overrides)
+                if (helloWait > 0L) delay(helloWait)
+
                 val hello = GarenaPacketCodec.buildUdpHelloPacket(accountId, udpKeyBytes)
                 udpSocket.send(DatagramPacket(hello, hello.size, addr, port))
                 onLog("🚀 [$matchNumber] UDP Handshake -> ${params.serverIpPort} ($region)", LogSeverity.INFO)
+
+                val msgKeyMin = 0x6E
+                val msgKeySpan = (0x75 - msgKeyMin + 1)
+                var homorMsgKey = msgKeyMin + random.nextInt(msgKeySpan)
+                var homorOrderId = 0x8000 + random.nextInt(0x7000)
+                var tick = 0
 
                 val recvBuf = ByteArray(4096)
                 val startTime = System.currentTimeMillis()
@@ -666,8 +700,22 @@ class GarenaAccountEngine(
                     val ping = GarenaPacketCodec.buildUdpPingPacket(udpKeyBytes)
                     val fire = GarenaPacketCodec.buildUdpAntiAfkPacket(udpKeyBytes)
                     udpSocket.send(DatagramPacket(ping, ping.size, addr, port))
-                    delay(1200)
+                    delay(bypassPacketJitterMs(650L, overrides))
                     udpSocket.send(DatagramPacket(fire, fire.size, addr, port))
+
+                    if (overrides.enableHomorSkill) {
+                        val skillPkt = GarenaPacketCodec.buildHomorSkillPacket(
+                            keyBytes = udpKeyBytes,
+                            msgKey = homorMsgKey,
+                            orderId = homorOrderId,
+                            accountId = accountId,
+                            skillId = overrides.homorSkillId,
+                            tick = tick++
+                        )
+                        homorMsgKey = msgKeyMin + ((homorMsgKey - msgKeyMin + 1) % msgKeySpan)
+                        homorOrderId = (homorOrderId + 1) and 0xFFFF
+                        udpSocket.send(DatagramPacket(skillPkt, skillPkt.size, addr, port))
+                    }
 
                     val incoming = DatagramPacket(recvBuf, recvBuf.size)
                     val received = runCatching {
@@ -680,7 +728,10 @@ class GarenaAccountEngine(
                             return@use true
                         }
                     }
-                    delay(1200)
+
+                    val span = (overrides.antiAfkMaxMs - overrides.antiAfkMinMs).coerceAtLeast(200L)
+                    val baseDelay = overrides.antiAfkMinMs + random.nextInt(span.toInt()).toLong()
+                    delay(bypassPacketJitterMs(baseDelay, overrides))
                 }
                 true
             }
@@ -709,12 +760,24 @@ class GarenaAccountEngine(
         }
     }
 
-    private fun pingGarenaLoginServer(client: OkHttpClient, majorBase: String, releaseVer: String): Boolean {
+    private fun pingGarenaLoginServer(
+        client: OkHttpClient,
+        majorBase: String,
+        releaseVer: String,
+        overrides: VaultRuntimeOverrides
+    ): Boolean {
+        val pingTarget = overrides.pingUrl.takeIf { it.startsWith("http") }
+            ?: "${majorBase.trimEnd('/')}/Ping"
         return runCatching {
             val req = Request.Builder()
-                .url("${majorBase.trimEnd('/')}/Ping")
+                .url(pingTarget)
                 .header("ReleaseVersion", releaseVer)
-                .header("User-Agent", "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
+                .header(
+                    "User-Agent",
+                    overrides.customUserAgent.ifBlank {
+                        "UnityPlayer/${overrides.unityVersion} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+                    }
+                )
                 .get()
                 .build()
             executeWithDirectFallback(client, req) { it.code in 200..404 }
@@ -858,16 +921,19 @@ class GarenaAccountEngine(
             val regUrl = overrides.urlGuestRegister.ifBlank { "https://100067.connect.garena.com/api/v2/oauth/guest:register" }
             val regSig = CryptoUtils.hmacSha256Hex(regPayload)
 
+            val effectiveGaSv = overrides.customXGaSv.ifBlank { "1794926872" }
+            val effectiveCookie = overrides.customCookie.ifBlank { GarenaPacketCodec.DATADOME_SHARED_COOKIE }
+
             fun postRegister(withCookie: Boolean): Triple<Boolean, Int, String> {
                 val builder = Request.Builder()
                     .url(regUrl)
                     .header("Accept", "application/json")
                     .header("User-Agent", ua)
                     .header("Authorization", "Signature $regSig")
-                    .header("X-GA-SV", "1794926872")
+                    .header("X-GA-SV", effectiveGaSv)
                     .header("ReleaseVersion", ver.releaseVersion)
                 if (withCookie) {
-                    builder.header("Cookie", GarenaPacketCodec.DATADOME_SHARED_COOKIE)
+                    builder.header("Cookie", effectiveCookie)
                 }
                 return executeWithDirectFallback(client, builder.post(regPayload.toRequestBody(jsonMedia)).build()) { resp ->
                     Triple(resp.isSuccessful, resp.code, resp.body?.string().orEmpty())
@@ -1027,11 +1093,15 @@ class GarenaAccountEngine(
                     .header("ReleaseVersion", ver.releaseVersion)
                     .header("User-Agent", "UnityPlayer/${overrides.unityVersion} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
                     .header("X-GA", "v1 1")
-                    .header("X-GA-SV", "1794926872")
+                    .header("X-GA-SV", overrides.customXGaSv.ifBlank { "1794926872" })
                     .header("X-Unity-Version", overrides.unityVersion)
                     .post(GarenaPacketCodec.buildChooseNewbieChoicePayload().toRequestBody(formOctMedia))
                     .build()
                 executeWithDirectFallback(client, newbieReq) { it.code }
+            }
+
+            if (overrides.enableHomorSkill && parsed.jwt.isNotBlank()) {
+                initHomorRoles(client, clientBase, parsed.jwt, ver.releaseVersion, overrides)
             }
 
             if (guildId.isNotBlank() && guildId != "0") {
@@ -1161,7 +1231,111 @@ class GarenaAccountEngine(
         }.getOrDefault(false)
     }
 
+    suspend fun executeHomorRoleSyncForVaultAccounts(
+        httpClient: OkHttpClient,
+        overrides: VaultRuntimeOverrides,
+        onLog: (String, LogSeverity) -> Unit
+    ): Int = withContext(Dispatchers.IO) {
+        val accounts = repository.loadAccounts()
+            .filter { it.jwtToken.isNotBlank() }
+            .take(8)
+        if (accounts.isEmpty()) {
+            onLog("⚠️ No active JWT accounts in vault yet for GiveAccountNewbieRoles.", LogSeverity.WARNING)
+            return@withContext 0
+        }
+        var synced = 0
+        accounts.forEach { acc ->
+            val baseUrl = acc.serverUrl.ifBlank {
+                if (acc.region.equals("IND", ignoreCase = true)) "https://clientbp.freefireind.in"
+                else "https://clientbp.ppmainecoonghj.com"
+            }
+            val ok = initHomorRoles(
+                client = httpClient,
+                clientBase = baseUrl,
+                jwt = acc.jwtToken,
+                releaseVersion = overrides.releaseVersion,
+                overrides = overrides
+            )
+            if (ok) {
+                synced++
+                onLog("✔ [HOMOR] ${acc.name} preset loadout (${overrides.homorSkillId}) synced", LogSeverity.SUCCESS)
+            }
+        }
+        synced
+    }
+
+    private fun initHomorRoles(
+        client: OkHttpClient,
+        clientBase: String,
+        jwt: String,
+        releaseVersion: String,
+        overrides: VaultRuntimeOverrides
+    ): Boolean {
+        val cleanBase = clientBase.trimEnd('/')
+        if (!cleanBase.startsWith("http") || jwt.isBlank()) return false
+        val formOctMedia = "application/x-www-form-urlencoded".toMediaType()
+        val homorUnity = "2022.3.47f1"
+        val ua = "UnityPlayer/$homorUnity (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+
+        val ok1 = runCatching {
+            val req = Request.Builder()
+                .url("$cleanBase/GiveAccountNewbieRoles")
+                .header("Authorization", "Bearer $jwt")
+                .header("X-GA", "v1 1")
+                .header("ReleaseVersion", releaseVersion)
+                .header("User-Agent", ua)
+                .header("Accept", "*/*")
+                .header("X-Unity-Version", homorUnity)
+                .post(GarenaPacketCodec.buildGiveNewbieRolesPayload().toRequestBody(formOctMedia))
+                .build()
+            executeWithDirectFallback(client, req) { it.isSuccessful }
+        }.getOrDefault(false)
+
+        runCatching { Thread.sleep(280L) }
+
+        val ok2 = runCatching {
+            val req = Request.Builder()
+                .url("$cleanBase/SelectPresetLoadout")
+                .header("Authorization", "Bearer $jwt")
+                .header("X-GA", "v1 1")
+                .header("ReleaseVersion", releaseVersion)
+                .header("User-Agent", ua)
+                .header("Accept", "*/*")
+                .header("X-Unity-Version", homorUnity)
+                .post(GarenaPacketCodec.buildSelectPresetLoadoutPayload(overrides.homorSkillId).toRequestBody(formOctMedia))
+                .build()
+            executeWithDirectFallback(client, req) { it.isSuccessful }
+        }.getOrDefault(false)
+
+        return ok1 || ok2
+    }
+
+    private fun bypassTimingJitterMs(baseMs: Long, spreadMs: Long, overrides: VaultRuntimeOverrides): Long {
+        if (!overrides.safePlayMode || !overrides.bypassTimingJitter) return baseMs
+        val delta = random.nextInt((spreadMs * 2L).toInt().coerceAtLeast(2)).toLong() - spreadMs
+        return (baseMs + delta).coerceAtLeast(50L)
+    }
+
+    private fun bypassPacketJitterMs(baseMs: Long, overrides: VaultRuntimeOverrides): Long {
+        if (!overrides.safePlayMode || !overrides.bypassPacketJitter) return baseMs
+        val spread = (baseMs * 0.35).toLong().coerceAtLeast(50L)
+        val delta = random.nextInt((spread * 2L).toInt().coerceAtLeast(2)).toLong() - spread
+        return (baseMs + delta).coerceAtLeast(100L)
+    }
+
+    private fun bypassHelloDelayMs(overrides: VaultRuntimeOverrides): Long {
+        if (!overrides.safePlayMode || !overrides.bypassHelloDelay) return 0L
+        return (10 + random.nextInt(90)).toLong()
+    }
+
+    private fun bypassKaJitterMs(baseMs: Long, overrides: VaultRuntimeOverrides): Long {
+        if (!overrides.safePlayMode || !overrides.bypassKaJitter) return baseMs
+        val delta = random.nextInt(1300).toLong() - 500L
+        return (baseMs + delta).coerceAtLeast(1000L)
+    }
+
     private fun buildUserAgent(region: String, remoteVer: String, overrides: VaultRuntimeOverrides): String {
+        if (overrides.customUserAgent.isNotBlank()) return overrides.customUserAgent
         return if (region == "IND") {
             "GarenaMSDK/4.0.44(samsung SM-A155F;Android 14;hi;IND;app $remoteVer 2019121269;)"
         } else {

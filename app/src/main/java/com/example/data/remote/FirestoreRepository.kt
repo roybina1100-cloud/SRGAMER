@@ -12,15 +12,19 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 /**
- * Silent, payload-encrypted background synchronization adapter.
- * Operates transparently in Guest Mode without requiring any sign-up or login prompt.
+ * Encrypted Firebase Firestore synchronization repository for license keys and sandbox configuration.
+ * All operations require an authenticated Google Sign-In session.
  */
 class FirestoreRepository(private val db: FirebaseFirestore) {
 
@@ -32,47 +36,64 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
 
     private val auth: FirebaseAuth = FirebaseAuth.getInstance()
 
-    fun observeLicenses(): Flow<List<LicenseKeySummary>> = flow {
-        val user = auth.currentUser
-        if (user == null) {
-            emit(emptyList())
-            return@flow
+    private fun currentUserIdOrNull(): String? =
+        auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+
+    private fun requireUserId(): String =
+        currentUserIdOrNull()
+            ?: throw IllegalStateException("Google Sign-In required before accessing Firebase Firestore.")
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeLicenses(): Flow<List<LicenseKeySummary>> = callbackFlow {
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            trySend(firebaseAuth.currentUser)
         }
-        val isBootstrappedAdmin = user.email == ADMIN_BOOTSTRAP_EMAIL && user.isEmailVerified
-        val query = if (isBootstrappedAdmin) {
-            db.collection("licenses")
+        auth.addAuthStateListener(listener)
+        trySend(auth.currentUser)
+        awaitClose { auth.removeAuthStateListener(listener) }
+    }.flatMapLatest { user ->
+        if (user == null || user.uid.isBlank()) {
+            flowOf(emptyList())
         } else {
-            db.collection("licenses").whereEqualTo("ownerId", user.uid)
-        }
-        val path = "licenses"
-        query.snapshots()
-            .map { snapshot ->
-                snapshot.documents.mapNotNull { doc ->
-                    doc.toObject(
-                        FirestoreLicenseRecord::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )?.toSummary()
-                }.sortedByDescending { it.createdAtMs }
+            val uid = user.uid
+            val isBootstrappedAdmin = user.email == ADMIN_BOOTSTRAP_EMAIL && user.isEmailVerified
+            val query = if (isBootstrappedAdmin) {
+                db.collection("licenses")
+            } else {
+                db.collection("licenses").whereEqualTo("ownerId", uid)
             }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val exceptionToLog = firestoreError ?: (error as? Exception)
-                if (exceptionToLog != null) {
-                    handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+            val path = "licenses"
+            query.snapshots()
+                .map { snapshot ->
+                    snapshot.documents.mapNotNull { doc ->
+                        doc.toObject(
+                            FirestoreLicenseRecord::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )?.toSummary()
+                    }.sortedByDescending { it.createdAtMs }
                 }
-                emit(emptyList())
-            }
-            .collect { emit(it) }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw firestoreError ?: error
+                }
+        }
     }
 
     suspend fun getLicenseByCode(keyCode: String): Result<LicenseKeySummary?> {
+        if (currentUserIdOrNull() == null) {
+            return Result.failure(IllegalStateException("Cloud sync not signed in"))
+        }
         val path = "licenses/$keyCode"
-        val user = auth.currentUser ?: return Result.success(null)
         return try {
-            if (user.uid.isBlank()) return Result.success(null)
+            requireUserId()
+            require(keyCode.isNotBlank()) { "License key code cannot be blank" }
             val doc = db.collection("licenses").document(keyCode).get().await()
             val record = doc.toObject(
                 FirestoreLicenseRecord::class.java,
@@ -83,7 +104,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
-            Result.success(null)
+            Result.failure(e)
         }
     }
 
@@ -91,7 +112,12 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         keyCode: String,
         maxDevices: Int,
         durationMinutes: Long,
-        note: String
+        note: String,
+        createdAtMsOverride: Long = System.currentTimeMillis(),
+        firstActivatedAtMs: Long? = null,
+        expiresAtMs: Long? = null,
+        boundDevices: List<String> = emptyList(),
+        isRevoked: Boolean = false
     ): Result<LicenseKeySummary> {
         val safeDevices = maxDevices.coerceIn(1, 1000)
         val safeMinutes = durationMinutes.coerceIn(1L, 5256000L)
@@ -100,26 +126,28 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             keyCode = keyCode,
             maxDevices = safeDevices,
             durationMinutes = safeMinutes,
-            createdAtMs = System.currentTimeMillis(),
-            firstActivatedAtMs = null,
-            expiresAtMs = null,
-            boundDevices = emptyList(),
-            isRevoked = false,
+            createdAtMs = createdAtMsOverride,
+            firstActivatedAtMs = firstActivatedAtMs,
+            expiresAtMs = expiresAtMs,
+            boundDevices = boundDevices.distinct(),
+            isRevoked = isRevoked,
             note = safeNote
         )
 
-        val uid = auth.currentUser?.uid ?: return Result.success(localSummary)
+        val uid = currentUserIdOrNull()
+            ?: return Result.failure(IllegalStateException("Cloud sync not signed in"))
         val path = "licenses/$keyCode"
         return try {
-            val encryptedNote = if (safeNote.isBlank()) "" else VaultCipher.encryptText(safeNote).take(512)
+            val encryptedNote = if (safeNote.isBlank()) "" else VaultCipher.encryptText(safeNote)
+            require(encryptedNote.length <= 512) { "Encrypted note exceeds schema limit" }
             val payload = mapOf(
                 "ownerId" to uid,
                 "maxDevices" to safeDevices,
                 "durationMinutes" to safeMinutes,
-                "firstActivatedAtMs" to 0L,
-                "expiresAtMs" to 0L,
-                "boundDevices" to emptyList<String>(),
-                "revoked" to false,
+                "firstActivatedAtMs" to (firstActivatedAtMs ?: 0L),
+                "expiresAtMs" to (expiresAtMs ?: 0L),
+                "boundDevices" to boundDevices.distinct().take(1000),
+                "revoked" to isRevoked,
                 "note" to encryptedNote,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
@@ -130,7 +158,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
-            Result.success(localSummary)
+            Result.failure(e)
         }
     }
 
@@ -140,12 +168,15 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         firstActivatedAtMs: Long,
         expiresAtMs: Long
     ): Result<Unit> {
-        if (auth.currentUser == null) return Result.success(Unit)
+        if (currentUserIdOrNull() == null) {
+            return Result.failure(IllegalStateException("Cloud sync not signed in"))
+        }
         val path = "licenses/$keyCode"
         return try {
+            requireUserId()
             db.collection("licenses").document(keyCode).update(
                 mapOf(
-                    "boundDevices" to boundDevices.distinct(),
+                    "boundDevices" to boundDevices.distinct().take(1000),
                     "firstActivatedAtMs" to firstActivatedAtMs,
                     "expiresAtMs" to expiresAtMs,
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -156,14 +187,17 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.success(Unit)
+            Result.failure(e)
         }
     }
 
     suspend fun resetLicense(keyCode: String): Result<Unit> {
-        if (auth.currentUser == null) return Result.success(Unit)
+        if (currentUserIdOrNull() == null) {
+            return Result.failure(IllegalStateException("Cloud sync not signed in"))
+        }
         val path = "licenses/$keyCode"
         return try {
+            requireUserId()
             db.collection("licenses").document(keyCode).update(
                 mapOf(
                     "boundDevices" to emptyList<String>(),
@@ -178,14 +212,17 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.success(Unit)
+            Result.failure(e)
         }
     }
 
     suspend fun toggleRevokeLicense(keyCode: String, revoked: Boolean): Result<Unit> {
-        if (auth.currentUser == null) return Result.success(Unit)
+        if (currentUserIdOrNull() == null) {
+            return Result.failure(IllegalStateException("Cloud sync not signed in"))
+        }
         val path = "licenses/$keyCode"
         return try {
+            requireUserId()
             db.collection("licenses").document(keyCode).update(
                 mapOf(
                     "revoked" to revoked,
@@ -197,26 +234,30 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.success(Unit)
+            Result.failure(e)
         }
     }
 
     suspend fun deleteLicense(keyCode: String): Result<Unit> {
-        if (auth.currentUser == null) return Result.success(Unit)
+        if (currentUserIdOrNull() == null) {
+            return Result.failure(IllegalStateException("Cloud sync not signed in"))
+        }
         val path = "licenses/$keyCode"
         return try {
+            requireUserId()
             db.collection("licenses").document(keyCode).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
-            Result.success(Unit)
+            Result.failure(e)
         }
     }
 
     suspend fun saveUserConfig(config: SandboxConfig): Result<Unit> {
-        val resolvedUid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val resolvedUid = currentUserIdOrNull()
+            ?: return Result.failure(IllegalStateException("Cloud sync not signed in"))
         val path = "users/$resolvedUid"
         return try {
             val docRef = db.collection("users").document(resolvedUid)
@@ -226,14 +267,14 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
                 "CUSTOM", "DIRECT" -> config.proxyMode.uppercase()
                 else -> "AUTO"
             }
-            val cleanGuild = config.guildId.trim().ifBlank { "3057112074" }
-            val encryptedGuild = VaultCipher.encryptText(cleanGuild).take(256)
-            val cleanProxy = config.customProxy.trim()
-            val encryptedProxy = if (cleanProxy.isBlank()) "" else VaultCipher.encryptText(cleanProxy).take(512)
-            val cleanTg = config.telegramChannelUrl.trim()
-            val encryptedTg = if (cleanTg.isBlank()) "" else VaultCipher.encryptText(cleanTg).take(512)
-            val cleanMaintMsg = config.maintenanceMessage.trim().ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
-            val encryptedMaintMsg = VaultCipher.encryptText(cleanMaintMsg).take(512)
+            val cleanGuild = config.guildId.trim().ifBlank { "3057112074" }.take(120)
+            val encryptedGuild = VaultCipher.encryptText(cleanGuild)
+            val cleanProxy = config.customProxy.trim().take(200)
+            val encryptedProxy = if (cleanProxy.isBlank()) "" else VaultCipher.encryptText(cleanProxy)
+            val cleanTg = config.telegramChannelUrl.trim().take(200)
+            val encryptedTg = if (cleanTg.isBlank()) "" else VaultCipher.encryptText(cleanTg)
+            val cleanMaintMsg = config.maintenanceMessage.trim().ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }.take(240)
+            val encryptedMaintMsg = VaultCipher.encryptText(cleanMaintMsg)
 
             if (existing.exists()) {
                 docRef.update(
@@ -273,12 +314,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
-            Result.success(Unit)
+            Result.failure(e)
         }
     }
 
     suspend fun fetchUserConfig(): Result<SandboxConfig?> {
-        val resolvedUid = auth.currentUser?.uid ?: return Result.success(null)
+        val resolvedUid = currentUserIdOrNull()
+            ?: return Result.failure(IllegalStateException("Cloud sync not signed in"))
         val path = "users/$resolvedUid"
         return try {
             val doc = db.collection("users").document(resolvedUid).get().await()
@@ -305,7 +347,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
-            Result.success(null)
+            Result.failure(e)
         }
     }
 

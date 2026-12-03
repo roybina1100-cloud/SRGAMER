@@ -102,4 +102,13 @@
     <string name="hud_tab_accounts">ACCOUNTS</string>
     <string name="hud_tab_clans">CLANS</string>
     <string name="hud_tab_deps">FILES &amp; DEPS</string>
+
+    <!-- Google Sign-In Cloud Sync -->
+    <string name="auth_title">SR TERMHOST CLOUD SYNC</string>
+    <string name="auth_subtitle">Connect your Google account to sync encrypted keys, vault scripts, and sandbox settings across devices.</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_checking_session">Checking saved Google session...</string>
+    <string name="auth_sign_out">Sign Out</string>
+    <string name="auth_connect_google">Connect Google</string>
+    <string name="auth_local_mode">Local Storage Mode (No Sign-Up)</string>
 </resources>

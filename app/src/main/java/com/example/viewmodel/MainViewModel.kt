@@ -1,6 +1,6 @@
 package com.example.viewmodel
 
-import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -24,10 +24,13 @@ import com.example.engine.WorkspaceDataRepository
 import com.example.engine.WorkspaceProvisioner
 import com.example.engine.WorkspaceReport
 import com.example.service.EngineRuntimeController
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -87,18 +90,20 @@ data class MainUiState(
 }
 
 class MainViewModel(
-    application: Application,
-    private val firestoreRepo: FirestoreRepository
+    private val appContext: Context,
+    private val firestoreRepo: FirestoreRepository,
+    initialUserId: String? = null
 ) : ViewModel() {
 
-    private val appContext = application.applicationContext
-    private val database = SrDatabase.getInstance(application)
-    private val prefs = AppPreferences(application)
-    private val licenseManager = LicenseManager(application, database.licenseDao(), prefs, firestoreRepo)
-    private val provisioner = WorkspaceProvisioner(application)
+    private val database = SrDatabase.getInstance(appContext)
+    private val prefs = AppPreferences(appContext)
+    private val licenseManager = LicenseManager(appContext, database.licenseDao(), prefs, firestoreRepo)
+    private val provisioner = WorkspaceProvisioner(appContext)
     private val dataRepo = WorkspaceDataRepository(provisioner)
     private val proxyManager = ProxyManager()
     private val commandProcessor = CommandProcessor(provisioner, dataRepo)
+    @Volatile private var currentAuthUid: String? = initialUserId?.takeIf { it.isNotBlank() }
+    @Volatile private var didInitialCloudBackfill = false
 
     // Wizard selections
     private var wizardCount: Int = 8
@@ -168,9 +173,11 @@ class MainViewModel(
             val clans = dataRepo.loadClanHistory()
             val glory = dataRepo.loadGlorySnapshot()
 
-            val cloudConfig = firestoreRepo.fetchUserConfig().getOrNull()
-            if (cloudConfig != null) {
-                prefs.saveSandboxConfig(cloudConfig)
+            if (currentAuthUid != null) {
+                val cloudConfig = firestoreRepo.fetchUserConfig().getOrNull()
+                if (cloudConfig != null) {
+                    prefs.saveSandboxConfig(cloudConfig)
+                }
             }
 
             _uiState.update {
@@ -206,11 +213,36 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
-            licenseManager.observeCloudLicenses().collect { cloudKeys ->
-                if (cloudKeys.isNotEmpty()) {
-                    licenseManager.cacheCloudKeysLocally(cloudKeys)
+            licenseManager.observeCloudLicenses()
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    val fsEx = generateSequence<Throwable>(e) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    val reason = fsEx?.message ?: e.localizedMessage ?: "Cloud sync unavailable"
+                    if (currentAuthUid != null) {
+                        appendLog("⚠️ Firebase license sync warning: $reason", LogSeverity.WARNING)
+                    }
                 }
-            }
+                .collect { cloudKeys ->
+                    val activeUid = currentAuthUid
+                    if (activeUid == null) {
+                        return@collect
+                    }
+                    if (cloudKeys.isNotEmpty()) {
+                        licenseManager.cacheCloudKeysLocally(cloudKeys)
+                    }
+                    if (!didInitialCloudBackfill) {
+                        didInitialCloudBackfill = true
+                        val backfilled = licenseManager.syncLocalKeysToCloud(cloudKeys)
+                        if (backfilled > 0) {
+                            appendLog(
+                                "☁ Synced $backfilled local license key(s) to Firebase Cloud ($activeUid).",
+                                LogSeverity.SUCCESS
+                            )
+                        }
+                    }
+                }
         }
 
         viewModelScope.launch {
@@ -238,6 +270,21 @@ class MainViewModel(
                     is LicenseValidationResult.Invalid -> {
                         prefs.setActiveLicenseKey(null)
                     }
+                }
+            }
+        }
+    }
+
+    fun updateCloudAuthUser(uid: String?) {
+        val normalized = uid?.takeIf { it.isNotBlank() }
+        if (currentAuthUid == normalized) return
+        currentAuthUid = normalized
+        didInitialCloudBackfill = false
+        if (normalized != null) {
+            viewModelScope.launch {
+                val cloudConfig = firestoreRepo.fetchUserConfig().getOrNull()
+                if (cloudConfig != null) {
+                    prefs.saveSandboxConfig(cloudConfig)
                 }
             }
         }
@@ -589,7 +636,9 @@ class MainViewModel(
                 customProxy = resolvedCustom
             )
             prefs.saveSandboxConfig(updatedCfg)
-            firestoreRepo.saveUserConfig(updatedCfg)
+            if (currentAuthUid != null) {
+                firestoreRepo.saveUserConfig(updatedCfg)
+            }
         }
         launchBotExecution(
             region = wizardRegion,
@@ -734,7 +783,9 @@ class MainViewModel(
     fun saveSandboxConfig(config: SandboxConfig) {
         viewModelScope.launch {
             prefs.saveSandboxConfig(config)
-            firestoreRepo.saveUserConfig(config)
+            if (currentAuthUid != null) {
+                firestoreRepo.saveUserConfig(config)
+            }
             _uiState.update { it.copy(showSettingsDialog = false) }
             appendLog(
                 "⚙ Config saved: Region=${config.region} • Bots=${config.botCount} • Proxy=${config.proxyMode}",
@@ -782,8 +833,24 @@ class MainViewModel(
                 durationMinutes = durationMinutes.coerceAtLeast(1L),
                 note = note
             )
-            res.onSuccess { created ->
-                appendLog("🗝️ License key generated: ${created.keyCode}", LogSeverity.SUCCESS)
+            res.onSuccess { outcome ->
+                if (outcome.syncedToCloud) {
+                    appendLog("🗝️ License key saved to Firebase Cloud: ${outcome.key.keyCode}", LogSeverity.SUCCESS)
+                    _uiState.update {
+                        it.copy(adminFileStatusMessage = "☁ Saved ${outcome.key.keyCode} to Firebase Cloud")
+                    }
+                } else if (currentAuthUid == null) {
+                    appendLog("🗝️ License key saved locally: ${outcome.key.keyCode}", LogSeverity.SUCCESS)
+                    _uiState.update {
+                        it.copy(adminFileStatusMessage = "🗝️ Saved ${outcome.key.keyCode} locally (Connect Google in Admin for Cloud Sync)")
+                    }
+                } else {
+                    val errMsg = outcome.cloudError ?: "Pending cloud connection"
+                    appendLog("⚠️ Key ${outcome.key.keyCode} cached locally (Firebase: $errMsg)", LogSeverity.WARNING)
+                    _uiState.update {
+                        it.copy(adminFileStatusMessage = "Saved locally; Firebase sync pending: $errMsg")
+                    }
+                }
             }
         }
     }
@@ -937,7 +1004,9 @@ class MainViewModel(
                 maintenanceMessage = message.trim().ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
             )
             prefs.saveSandboxConfig(updated)
-            firestoreRepo.saveUserConfig(updated)
+            if (currentAuthUid != null) {
+                firestoreRepo.saveUserConfig(updated)
+            }
             if (enabled) {
                 EngineRuntimeController.stopAutomation(
                     context = appContext,

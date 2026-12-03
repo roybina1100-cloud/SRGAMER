@@ -88,7 +88,14 @@ class CommandProcessor(
                     onVerifyKey(arg)
                 }
             }
-            "start", "run" -> onStartRequested(arg.takeIf { it.isNotBlank() })
+            "start", "run" -> {
+                val target = arg.takeIf { it.isNotBlank() }
+                if (target != null && target !in setOf("main.py", "br_engine.py")) {
+                    onRunStandaloneScript(target)
+                } else {
+                    onStartRequested(target)
+                }
+            }
             "python", "python3" -> {
                 val target = arg.ifBlank { null }
                 if (target != null && target !in setOf("main.py", "br_engine.py")) {
@@ -96,6 +103,10 @@ class CommandProcessor(
                 } else {
                     onStartRequested(target ?: "main.py")
                 }
+            }
+            "bypass" -> {
+                val target = arg.ifBlank { "homor_rudp.py" }
+                onRunStandaloneScript(target)
             }
             "stop" -> onStopRequested()
             "restart" -> onRestartRequested()

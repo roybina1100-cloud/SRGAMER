@@ -36,6 +36,10 @@ jobs:
           printf "\nd975f751698a77b662f1254ddbeed3901e976f5a\n" > "$SDK_DIR/licenses/intel-android-extra-license"
           printf "\n33b6a2b64607f11b759f320ef9dff4ae5c47d97a\n" > "$SDK_DIR/licenses/google-gdk-license"
           printf "\n601085b94cd77f0b54ff86406957099ebe79c4d6\n" > "$SDK_DIR/licenses/android-googletv-license"
+          printf "\nceff83576aac4f7f37cb98fe189e9fb3c49d3b81\n" > "$SDK_DIR/licenses/android-googlexr-license"
+          printf "\n859f317696f67ef3d7f30a50a5560e7834b43903\n" > "$SDK_DIR/licenses/android-sdk-arm-dbt-license"
+          printf "\n3a7848b1d7366ca5cfa0be477627644ca73f47e3\n" > "$SDK_DIR/licenses/microxr-sysimage-license"
+          printf "\ne9acab5b5fbb560a72cfaecce8946896ff6aab9d\n" > "$SDK_DIR/licenses/mips-android-sysimage-license"
 
           SDKMANAGER=""
           if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
@@ -58,6 +62,10 @@ jobs:
           SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
           SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+          fi
+
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
               base64 -d debug.keystore.base64 > debug.keystore
@@ -68,13 +76,18 @@ jobs:
 
           RELEASE_KEYSTORE="$RUNNER_TEMP/my-upload-key.jks"
           rm -f "$RELEASE_KEYSTORE"
-          STORE_PASS="${SECRET_STORE_PASS:-srtermhost_release_pass}"
-          KEY_PASS="${SECRET_KEY_PASS:-srtermhost_release_pass}"
 
           if [ -n "$SECRET_KEYSTORE_B64" ]; then
+            STORE_PASS="${SECRET_STORE_PASS:-srtermhost_release_pass}"
+            KEY_PASS="${SECRET_KEY_PASS:-srtermhost_release_pass}"
             echo "$SECRET_KEYSTORE_B64" | base64 -d > "$RELEASE_KEYSTORE"
           else
-            keytool -genkeypair -v -keystore "$RELEASE_KEYSTORE" -storepass "$STORE_PASS" -alias upload -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SR TermHost,O=SR,C=IN"
+            # Reuse debug.keystore RSA key so Release APK shares consistent SHA-1 with google-services.json & Debug APK (prevents signature mismatch install failures)
+            STORE_PASS="android"
+            KEY_PASS="android"
+            keytool -importkeystore \
+              -srckeystore debug.keystore -srcstorepass android -srcalias androiddebugkey -srckeypass android \
+              -destkeystore "$RELEASE_KEYSTORE" -deststorepass "$STORE_PASS" -destalias upload -destkeypass "$KEY_PASS" -noprompt
           fi
 
           echo "KEYSTORE_PATH=$RELEASE_KEYSTORE" >> "$GITHUB_ENV"
@@ -94,6 +107,44 @@ jobs:
 
       - name: Build Debug & Release APKs and Release AAB
         run: gradle :app:assembleDebug :app:assembleRelease :app:bundleRelease --no-daemon
+
+      - name: Sign APKs with v1, v2, and v3 schemes (Android 7 - Android 17)
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(ls "$SDK_DIR"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "apksigner not found under $SDK_DIR/build-tools"
+            exit 1
+          fi
+
+          for apk in app/build/outputs/apk/release/*.apk; do
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias upload \
+              --ks-pass "pass:$STORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --min-sdk-version 24 \
+              "$apk"
+            "$APKSIGNER" verify --verbose "$apk"
+          done
+
+          for apk in app/build/outputs/apk/debug/*.apk; do
+            "$APKSIGNER" sign \
+              --ks debug.keystore \
+              --ks-key-alias androiddebugkey \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --min-sdk-version 24 \
+              "$apk"
+            "$APKSIGNER" verify --verbose "$apk"
+          done
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

@@ -5,7 +5,7 @@ import android.content.Context
 import android.provider.Settings
 import com.example.data.remote.FirestoreRepository
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import java.security.SecureRandom
@@ -29,6 +29,12 @@ data class LicenseKeySummary(
     }
 }
 
+data class LicenseCreateOutcome(
+    val key: LicenseKeySummary,
+    val syncedToCloud: Boolean,
+    val cloudError: String? = null
+)
+
 sealed interface LicenseValidationResult {
     data class Valid(val key: LicenseKeySummary) : LicenseValidationResult
     data class Invalid(val reason: String) : LicenseValidationResult
@@ -47,7 +53,7 @@ class LicenseManager(
     }
 
     fun observeCloudLicenses(): Flow<List<LicenseKeySummary>> =
-        firestoreRepo.observeLicenses().catch { emit(emptyList()) }
+        firestoreRepo.observeLicenses()
 
     @SuppressLint("HardwareIds")
     suspend fun getCurrentDeviceId(): String {
@@ -80,9 +86,9 @@ class LicenseManager(
         maxDevices: Int,
         durationMinutes: Long,
         note: String = ""
-    ): Result<LicenseKeySummary> {
-        val safeDevices = maxDevices.coerceAtLeast(1)
-        val safeMinutes = durationMinutes.coerceAtLeast(1L)
+    ): Result<LicenseCreateOutcome> {
+        val safeDevices = maxDevices.coerceIn(1, 1000)
+        val safeMinutes = durationMinutes.coerceIn(1L, 5256000L)
         var code = generateReadableCode()
         while (dao.getKey(code) != null) {
             code = generateReadableCode()
@@ -104,11 +110,44 @@ class LicenseManager(
                 expiresAtMs = null,
                 boundDevices = emptyList(),
                 isRevoked = false,
-                note = note.trim()
+                note = note.trim().take(120)
             )
         }
+        // Always persist locally too; keys are only ever deleted on explicit Admin delete.
         cacheLocally(summary)
-        return Result.success(summary)
+        return Result.success(
+            LicenseCreateOutcome(
+                key = summary,
+                syncedToCloud = cloudResult.isSuccess,
+                cloudError = cloudResult.exceptionOrNull()?.localizedMessage
+            )
+        )
+    }
+
+    /**
+     * Backfills any locally-created keys into Firestore if they are not yet present in the cloud stream.
+     */
+    suspend fun syncLocalKeysToCloud(cloudKeys: List<LicenseKeySummary>): Int {
+        val cloudCodes = cloudKeys.map { it.keyCode }.toHashSet()
+        val localKeys = localKeysFlow.first()
+        var syncedCount = 0
+        for (local in localKeys) {
+            if (local.keyCode !in cloudCodes) {
+                val res = firestoreRepo.createLicense(
+                    keyCode = local.keyCode,
+                    maxDevices = local.maxDevices,
+                    durationMinutes = local.durationMinutes,
+                    note = local.note,
+                    createdAtMsOverride = local.createdAtMs,
+                    firstActivatedAtMs = local.firstActivatedAtMs,
+                    expiresAtMs = local.expiresAtMs,
+                    boundDevices = local.boundDevices,
+                    isRevoked = local.isRevoked
+                )
+                if (res.isSuccess) syncedCount++
+            }
+        }
+        return syncedCount
     }
 
     suspend fun verifyAndActivateKey(

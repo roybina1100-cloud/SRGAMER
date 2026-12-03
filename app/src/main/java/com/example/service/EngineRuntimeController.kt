@@ -139,13 +139,37 @@ object EngineRuntimeController {
                     LogSeverity.ACCENT
                 )
             }
-            if (!targetScriptName.isNullOrBlank()) {
-                VaultScriptRuntime.executeVaultModulePreview(
-                    provisioner = provisioner,
-                    fileName = targetScriptName,
-                    onLog = ::appendLog
-                )
-            }
+
+            val startupProxy = proxyManager.resolveWorkingProxy(
+                mode = proxyMode,
+                customProxyRaw = customProxy,
+                extraVaultProxies = runtimeOverrides.customProxies
+            )
+            _snapshot.update { it.copy(activeProxyLabel = startupProxy.displayEndpoint) }
+
+            val startupConfig = SandboxConfig(
+                region = region,
+                botCount = botCount,
+                guildId = guildId,
+                proxyMode = proxyMode,
+                customProxy = customProxy,
+                autoFallback = autoFallback
+            )
+
+            VaultScriptRuntime.executeAutomationStartupChain(
+                provisioner = provisioner,
+                proxyManager = proxyManager,
+                httpClient = proxyManager.buildHttpClient(startupProxy),
+                garenaEngine = garenaEngine,
+                config = startupConfig,
+                entryScriptName = targetScriptName ?: "main.py",
+                onLog = ::appendLog,
+                onProxyStatus = { proxyLabel ->
+                    _snapshot.update { it.copy(activeProxyLabel = proxyLabel) }
+                }
+            )
+
+            val refreshedOverrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
 
             try {
                 garenaEngine.runAutomationSession(
@@ -156,7 +180,7 @@ object EngineRuntimeController {
                     proxyMode = proxyMode,
                     customProxy = customProxy,
                     autoFallback = autoFallback,
-                    overrides = runtimeOverrides,
+                    overrides = refreshedOverrides,
                     onLog = ::appendLog,
                     onProxyStatus = { proxyLabel ->
                         _snapshot.update { it.copy(activeProxyLabel = proxyLabel) }
