@@ -41,6 +41,9 @@ service cloud.firestore {
              data.proxyMode is string && data.proxyMode in ['AUTO', 'CUSTOM', 'DIRECT'] &&
              (!('customProxy' in data) || (data.customProxy is string && data.customProxy.size() <= 512)) &&
              data.autoFallback is bool &&
+             (!('maintenanceEnabled' in data) || data.maintenanceEnabled is bool) &&
+             (!('telegramChannelUrl' in data) || (data.telegramChannelUrl is string && data.telegramChannelUrl.size() <= 512)) &&
+             (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 512)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -67,7 +70,7 @@ service cloud.firestore {
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'region', 'botCount', 'guildId', 'proxyMode', 'autoFallback', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'region', 'botCount', 'guildId', 'proxyMode', 'customProxy', 'autoFallback', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'region', 'botCount', 'guildId', 'proxyMode', 'customProxy', 'autoFallback', 'maintenanceEnabled', 'telegramChannelUrl', 'maintenanceMessage', 'createdAt', 'updatedAt']) &&
                        isValidUserConfig(incoming());
 
       allow update: if isSignedIn() &&
@@ -76,7 +79,7 @@ service cloud.firestore {
                        isValidUserConfig(incoming()) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['region', 'botCount', 'guildId', 'proxyMode', 'customProxy', 'autoFallback', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['region', 'botCount', 'guildId', 'proxyMode', 'customProxy', 'autoFallback', 'maintenanceEnabled', 'telegramChannelUrl', 'maintenanceMessage', 'updatedAt']);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }

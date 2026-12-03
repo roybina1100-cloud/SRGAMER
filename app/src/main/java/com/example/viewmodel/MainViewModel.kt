@@ -84,7 +84,8 @@ data class MainUiState(
     val showAdminGateDialog: Boolean = false,
     val adminGateError: String? = null,
     val showAdminPanelDialog: Boolean = false,
-    val showHudDialog: Boolean = false
+    val showHudDialog: Boolean = false,
+    val showMaintenanceDialog: Boolean = false
 ) {
     val isLicenseActive: Boolean
         get() = activeLicense != null && !activeLicense.isRevoked && !activeLicense.isExpired(nowMs)
@@ -291,6 +292,13 @@ class MainViewModel(
 
     fun onStartClicked() {
         val state = _uiState.value
+        if (state.sandboxConfig.maintenanceEnabled) {
+            botJob?.cancel()
+            botJob = null
+            _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
+            appendLog("🛠️ Maintenance Mode active — check Telegram channel for updates.", LogSeverity.WARNING)
+            return
+        }
         if (!state.isLicenseActive) {
             _uiState.update {
                 it.copy(
@@ -329,7 +337,15 @@ class MainViewModel(
     }
 
     fun onRestartClicked() {
-        if (!_uiState.value.isLicenseActive) {
+        val state = _uiState.value
+        if (state.sandboxConfig.maintenanceEnabled) {
+            botJob?.cancel()
+            botJob = null
+            _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
+            appendLog("🛠️ Maintenance Mode active — check Telegram channel for updates.", LogSeverity.WARNING)
+            return
+        }
+        if (!state.isLicenseActive) {
             _uiState.update {
                 it.copy(
                     showLicenseDialog = true,
@@ -868,6 +884,37 @@ class MainViewModel(
             )
         }
         appendLog("📂 [VAULT UPDATE] $statusMessage", LogSeverity.SUCCESS)
+    }
+
+    fun saveMaintenanceSettings(enabled: Boolean, telegramUrl: String, message: String) {
+        viewModelScope.launch {
+            val current = _uiState.value.sandboxConfig
+            val updated = current.copy(
+                maintenanceEnabled = enabled,
+                telegramChannelUrl = telegramUrl.trim(),
+                maintenanceMessage = message.trim().ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
+            )
+            prefs.saveSandboxConfig(updated)
+            firestoreRepo.saveUserConfig(updated)
+            if (enabled) {
+                botJob?.cancel()
+                botJob = null
+            }
+            _uiState.update {
+                it.copy(
+                    sandboxLabel = if (enabled) "Maintenance" else "Ready",
+                    adminFileStatusMessage = if (enabled) "Maintenance Mode ON" else "Maintenance Mode OFF"
+                )
+            }
+            appendLog(
+                if (enabled) "🛠️ Maintenance Mode enabled by Admin." else "✅ Maintenance Mode disabled by Admin.",
+                if (enabled) LogSeverity.WARNING else LogSeverity.SUCCESS
+            )
+        }
+    }
+
+    fun dismissMaintenanceDialog() {
+        _uiState.update { it.copy(showMaintenanceDialog = false) }
     }
 
     fun openHud() {

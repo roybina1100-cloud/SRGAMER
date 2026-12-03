@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.local.LicenseManager
+import com.example.data.local.SandboxConfig
 import com.example.engine.CryptoUtils
 import com.example.engine.ProtoWireCodec
 import com.example.engine.ProxyManager
@@ -90,5 +91,14 @@ class SrTermHostUnitTest {
         assertTrue(result.extracted.containsKey("accounts.json"))
         assertFalse(result.extracted.containsKey("evil.dex"))
         assertEquals(1, result.skipped.size)
+    }
+
+    @Test
+    fun normalizeTelegramUrlHandlesHandlesAndUrls() {
+        assertEquals("https://t.me/sr_bots", SandboxConfig.normalizeTelegramUrl("@sr_bots"))
+        assertEquals("https://t.me/sr_bots", SandboxConfig.normalizeTelegramUrl("t.me/sr_bots"))
+        assertEquals("https://t.me/sr_bots", SandboxConfig.normalizeTelegramUrl("https://t.me/sr_bots"))
+        assertEquals("https://t.me/sr_bots", SandboxConfig.normalizeTelegramUrl("sr_bots"))
+        assertEquals("", SandboxConfig.normalizeTelegramUrl("   "))
     }
 }

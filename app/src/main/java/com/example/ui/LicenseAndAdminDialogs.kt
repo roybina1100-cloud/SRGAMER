@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -23,7 +24,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
@@ -45,6 +49,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -69,6 +75,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.local.LicenseKeySummary
 import com.example.data.local.LicenseManager
+import com.example.data.local.SandboxConfig
 import com.example.engine.VaultModuleInfo
 import com.example.ui.theme.BorderSubtle
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -342,6 +349,7 @@ fun AdminPanelDialog(
     issuedKeys: List<LicenseKeySummary>,
     vaultModules: List<VaultModuleInfo>,
     adminFileStatusMessage: String?,
+    currentConfig: SandboxConfig,
     nowMs: Long,
     onGenerateKey: (maxDevices: Int, durationMinutes: Long, note: String) -> Unit,
     onResetKey: (String) -> Unit,
@@ -352,13 +360,14 @@ fun AdminPanelDialog(
     onReadModuleCode: (String) -> String,
     onSaveModuleCode: (String, String) -> Unit,
     onRestoreDefaultFiles: () -> Unit,
+    onSaveMaintenanceSettings: (enabled: Boolean, telegramUrl: String, message: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
 
-    var adminTab by remember { mutableIntStateOf(0) } // 0 = License Keys, 1 = Vault Files & ZIP
+    var adminTab by remember { mutableIntStateOf(0) } // 0 = Keys, 1 = Files & ZIP, 2 = Maintenance
     var editingModuleName by remember { mutableStateOf<String?>(null) }
 
     val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -427,9 +436,11 @@ fun AdminPanelDialog(
                     }
                 }
 
-                // Admin Section Tabs: License Keys vs Vault Files & ZIP
+                // Admin Section Tabs: License Keys | Vault Files & ZIP | Maintenance
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SelectorChip(
@@ -442,9 +453,26 @@ fun AdminPanelDialog(
                         selected = adminTab == 1,
                         onClick = { adminTab = 1 }
                     )
+                    SelectorChip(
+                        label = stringResource(R.string.admin_tab_maintenance),
+                        selected = adminTab == 2,
+                        onClick = { adminTab = 2 }
+                    )
                 }
 
-                if (adminTab == 1) {
+                if (adminTab == 2) {
+                    AdminMaintenanceTab(
+                        currentConfig = currentConfig,
+                        onSaveMaintenance = { enabled, url, msg ->
+                            onSaveMaintenanceSettings(enabled, url, msg)
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.maintenance_saved_toast),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                } else if (adminTab == 1) {
                     AdminVaultFilesTab(
                         vaultModules = vaultModules,
                         statusMessage = adminFileStatusMessage,
@@ -875,6 +903,234 @@ private fun EditModuleCodeDialog(
                     )
                 ) {
                     Text(stringResource(R.string.admin_save_code), fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdminMaintenanceTab(
+    currentConfig: SandboxConfig,
+    onSaveMaintenance: (enabled: Boolean, telegramUrl: String, message: String) -> Unit
+) {
+    var enabled by remember(currentConfig.maintenanceEnabled) {
+        mutableStateOf(currentConfig.maintenanceEnabled)
+    }
+    var telegramUrl by remember(currentConfig.telegramChannelUrl) {
+        mutableStateOf(currentConfig.telegramChannelUrl)
+    }
+    var maintenanceMsg by remember(currentConfig.maintenanceMessage) {
+        mutableStateOf(currentConfig.maintenanceMessage)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = if (enabled) PillRedBg else PillGreenBg,
+            border = BorderStroke(1.dp, if (enabled) NeonRed else NeonGreen)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.admin_maintenance_toggle_label),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = stringResource(R.string.admin_maintenance_toggle_desc),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { enabled = it },
+                    modifier = Modifier.testTag("admin_maintenance_switch"),
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = NeonRed,
+                        checkedTrackColor = PillRedBg,
+                        uncheckedThumbColor = NeonGreen,
+                        uncheckedTrackColor = PillGreenBg
+                    )
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = telegramUrl,
+            onValueChange = { telegramUrl = it.trim() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("admin_telegram_url_input"),
+            label = { Text(stringResource(R.string.admin_telegram_url_label)) },
+            placeholder = { Text(stringResource(R.string.admin_telegram_url_hint)) },
+            singleLine = true,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NeonCyan,
+                unfocusedBorderColor = BorderSubtle,
+                focusedTextColor = TextPrimary,
+                unfocusedTextColor = TextPrimary
+            )
+        )
+
+        OutlinedTextField(
+            value = maintenanceMsg,
+            onValueChange = { maintenanceMsg = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("admin_maintenance_message_input"),
+            label = { Text(stringResource(R.string.admin_maintenance_msg_label)) },
+            minLines = 2,
+            maxLines = 4,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NeonCyan,
+                unfocusedBorderColor = BorderSubtle,
+                focusedTextColor = TextPrimary,
+                unfocusedTextColor = TextPrimary
+            )
+        )
+
+        Button(
+            onClick = { onSaveMaintenance(enabled, telegramUrl, maintenanceMsg) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("admin_save_maintenance_button"),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (enabled) NeonAmber else NeonCyan,
+                contentColor = MaterialTheme.colorScheme.background
+            )
+        ) {
+            Text(stringResource(R.string.admin_save_maintenance), fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+fun MaintenanceNoticeDialog(
+    message: String,
+    telegramUrl: String,
+    onDismiss: () -> Unit
+) {
+    BackHandler(onBack = onDismiss)
+    val context = LocalContext.current
+    val normalizedLink = remember(telegramUrl) { SandboxConfig.normalizeTelegramUrl(telegramUrl) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            color = SurfaceElevated,
+            border = BorderStroke(1.5.dp, NeonAmber)
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Filled.Build, contentDescription = null, tint = NeonAmber)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.maintenance_dialog_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = NeonAmber,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.cd_close),
+                            tint = TextSecondary
+                        )
+                    }
+                }
+
+                Text(
+                    text = message.ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary
+                )
+
+                if (normalizedLink.isNotBlank()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = SurfaceConsole,
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f))
+                    ) {
+                        Text(
+                            text = normalizedLink,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = NeonCyan,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        if (normalizedLink.isBlank()) {
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.maintenance_no_link_toast),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            val opened = runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalizedLink)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                                true
+                            }.getOrDefault(false)
+                            if (!opened) {
+                                Toast.makeText(
+                                    context,
+                                    normalizedLink,
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("maintenance_join_telegram_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonCyan,
+                        contentColor = MaterialTheme.colorScheme.background
+                    )
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.maintenance_join_telegram), fontWeight = FontWeight.Bold)
+                }
+
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("maintenance_close_button"),
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary)
+                ) {
+                    Text(stringResource(R.string.maintenance_close))
                 }
             }
         }

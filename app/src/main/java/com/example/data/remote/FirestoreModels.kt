@@ -17,6 +17,9 @@ data class FirestoreUserConfig(
     val proxyMode: String = "AUTO",
     val customProxy: String = "",
     val autoFallback: Boolean = true,
+    val maintenanceEnabled: Boolean = false,
+    val telegramChannelUrl: String = "",
+    val maintenanceMessage: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

@@ -16,6 +16,7 @@ import com.example.ui.AdminAuthGateDialog
 import com.example.ui.AdminPanelDialog
 import com.example.ui.LicenseVerificationDialog
 import com.example.ui.LiveHudDialog
+import com.example.ui.MaintenanceNoticeDialog
 import com.example.ui.SettingsConfigDialog
 import com.example.ui.SrTermHostScreen
 import com.example.ui.theme.SrTermHostTheme
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
                         issuedKeys = uiState.allAdminKeys,
                         vaultModules = uiState.vaultModules,
                         adminFileStatusMessage = uiState.adminFileStatusMessage,
+                        currentConfig = uiState.sandboxConfig,
                         nowMs = uiState.nowMs,
                         onGenerateKey = vm::generateAdminLicenseKey,
                         onResetKey = vm::resetAdminKey,
@@ -107,7 +109,16 @@ class MainActivity : ComponentActivity() {
                         onReadModuleCode = vm::readAdminModuleCode,
                         onSaveModuleCode = vm::saveAdminModuleCode,
                         onRestoreDefaultFiles = vm::restoreDefaultVaultFiles,
+                        onSaveMaintenanceSettings = vm::saveMaintenanceSettings,
                         onDismiss = vm::dismissAdminPanel
+                    )
+                }
+
+                if (uiState.showMaintenanceDialog) {
+                    MaintenanceNoticeDialog(
+                        message = uiState.sandboxConfig.maintenanceMessage,
+                        telegramUrl = uiState.sandboxConfig.telegramChannelUrl,
+                        onDismiss = vm::dismissMaintenanceDialog
                     )
                 }
 

@@ -76,6 +76,18 @@
     <string name="admin_restore_defaults">Restore Default Files</string>
     <string name="admin_edit_code_title">EDIT MODULE</string>
     <string name="admin_save_code">SAVE MODULE</string>
+    <string name="admin_tab_maintenance">Maintenance</string>
+    <string name="admin_maintenance_toggle_label">Maintenance Mode</string>
+    <string name="admin_maintenance_toggle_desc">Block START and ask users to join your Telegram channel</string>
+    <string name="admin_telegram_url_label">Telegram Channel Link</string>
+    <string name="admin_telegram_url_hint">https://t.me/your_channel or @username</string>
+    <string name="admin_maintenance_msg_label">Maintenance Notice</string>
+    <string name="admin_save_maintenance">SAVE MAINTENANCE SETTINGS</string>
+    <string name="maintenance_dialog_title">SERVER MAINTENANCE</string>
+    <string name="maintenance_join_telegram">JOIN TELEGRAM CHANNEL</string>
+    <string name="maintenance_close">CLOSE</string>
+    <string name="maintenance_saved_toast">Maintenance settings saved</string>
+    <string name="maintenance_no_link_toast">No Telegram link configured yet</string>
 
     <!-- Proxy & Settings -->
     <string name="settings_proxy_mode_label">Proxy Routing</string>

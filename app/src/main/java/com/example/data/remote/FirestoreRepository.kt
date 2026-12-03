@@ -230,6 +230,10 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             val encryptedGuild = VaultCipher.encryptText(cleanGuild).take(256)
             val cleanProxy = config.customProxy.trim()
             val encryptedProxy = if (cleanProxy.isBlank()) "" else VaultCipher.encryptText(cleanProxy).take(512)
+            val cleanTg = config.telegramChannelUrl.trim()
+            val encryptedTg = if (cleanTg.isBlank()) "" else VaultCipher.encryptText(cleanTg).take(512)
+            val cleanMaintMsg = config.maintenanceMessage.trim().ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
+            val encryptedMaintMsg = VaultCipher.encryptText(cleanMaintMsg).take(512)
 
             if (existing.exists()) {
                 docRef.update(
@@ -240,6 +244,9 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
                         "proxyMode" to validProxyMode,
                         "customProxy" to encryptedProxy,
                         "autoFallback" to config.autoFallback,
+                        "maintenanceEnabled" to config.maintenanceEnabled,
+                        "telegramChannelUrl" to encryptedTg,
+                        "maintenanceMessage" to encryptedMaintMsg,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
@@ -253,6 +260,9 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
                         "proxyMode" to validProxyMode,
                         "customProxy" to encryptedProxy,
                         "autoFallback" to config.autoFallback,
+                        "maintenanceEnabled" to config.maintenanceEnabled,
+                        "telegramChannelUrl" to encryptedTg,
+                        "maintenanceMessage" to encryptedMaintMsg,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
@@ -284,7 +294,11 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
                     guildId = VaultCipher.decryptText(obj.guildId),
                     autoFallback = obj.autoFallback,
                     proxyMode = obj.proxyMode,
-                    customProxy = VaultCipher.decryptText(obj.customProxy)
+                    customProxy = VaultCipher.decryptText(obj.customProxy),
+                    maintenanceEnabled = obj.maintenanceEnabled,
+                    telegramChannelUrl = VaultCipher.decryptText(obj.telegramChannelUrl),
+                    maintenanceMessage = VaultCipher.decryptText(obj.maintenanceMessage)
+                        .ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
                 )
             )
         } catch (e: CancellationException) {

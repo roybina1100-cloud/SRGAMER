@@ -60,6 +60,9 @@ test("User config create and partial update succeed for owner and fail for other
       proxyMode: "AUTO",
       customProxy: "",
       autoFallback: true,
+      maintenanceEnabled: false,
+      telegramChannelUrl: "",
+      maintenanceMessage: "Scheduled update",
       createdAt: pastTs,
       updatedAt: pastTs,
     })
@@ -70,6 +73,9 @@ test("User config create and partial update succeed for owner and fail for other
       region: "BD",
       proxyMode: "CUSTOM",
       customProxy: "45.77.55.12:8080",
+      maintenanceEnabled: true,
+      telegramChannelUrl: "enc1:tg_encrypted_payload",
+      maintenanceMessage: "enc1:maint_msg_payload",
       updatedAt: new Date(Date.now() - 1000),
     })
   );

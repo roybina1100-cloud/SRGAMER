@@ -20,8 +20,30 @@ data class SandboxConfig(
     val guildId: String = "3057112074",
     val autoFallback: Boolean = true,
     val proxyMode: String = "AUTO",
-    val customProxy: String = ""
-)
+    val customProxy: String = "",
+    val maintenanceEnabled: Boolean = false,
+    val telegramChannelUrl: String = "",
+    val maintenanceMessage: String = DEFAULT_MAINTENANCE_MESSAGE
+) {
+    companion object {
+        const val DEFAULT_MAINTENANCE_MESSAGE =
+            "Server maintenance in progress. Please join our Telegram channel for updates and latest releases."
+
+        fun normalizeTelegramUrl(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            return when {
+                trimmed.startsWith("https://", ignoreCase = true) ||
+                    trimmed.startsWith("http://", ignoreCase = true) -> trimmed
+                trimmed.startsWith("tg://", ignoreCase = true) -> trimmed
+                trimmed.startsWith("@") -> "https://t.me/${trimmed.removePrefix("@")}"
+                trimmed.startsWith("t.me/", ignoreCase = true) ||
+                    trimmed.startsWith("telegram.me/", ignoreCase = true) -> "https://$trimmed"
+                else -> "https://t.me/$trimmed"
+            }
+        }
+    }
+}
 
 class AppPreferences(private val context: Context) {
 
@@ -34,6 +56,9 @@ class AppPreferences(private val context: Context) {
         val AUTO_FALLBACK = booleanPreferencesKey("sandbox_auto_fallback")
         val PROXY_MODE = stringPreferencesKey("sandbox_proxy_mode")
         val CUSTOM_PROXY = stringPreferencesKey("sandbox_custom_proxy")
+        val MAINTENANCE_ENABLED = booleanPreferencesKey("sandbox_maintenance_enabled")
+        val TELEGRAM_CHANNEL_URL = stringPreferencesKey("sandbox_telegram_url")
+        val MAINTENANCE_MESSAGE = stringPreferencesKey("sandbox_maintenance_message")
     }
 
     val activeLicenseKeyFlow: Flow<String?> = context.dataStore.data.map { prefs ->
@@ -47,7 +72,12 @@ class AppPreferences(private val context: Context) {
             guildId = prefs[Keys.GUILD_ID] ?: "3057112074",
             autoFallback = prefs[Keys.AUTO_FALLBACK] ?: true,
             proxyMode = prefs[Keys.PROXY_MODE] ?: "AUTO",
-            customProxy = prefs[Keys.CUSTOM_PROXY] ?: ""
+            customProxy = prefs[Keys.CUSTOM_PROXY] ?: "",
+            maintenanceEnabled = prefs[Keys.MAINTENANCE_ENABLED] ?: false,
+            telegramChannelUrl = prefs[Keys.TELEGRAM_CHANNEL_URL] ?: "",
+            maintenanceMessage = prefs[Keys.MAINTENANCE_MESSAGE]
+                ?.ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
+                ?: SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE
         )
     }
 
@@ -69,6 +99,10 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.AUTO_FALLBACK] = config.autoFallback
             prefs[Keys.PROXY_MODE] = config.proxyMode.uppercase().ifBlank { "AUTO" }
             prefs[Keys.CUSTOM_PROXY] = config.customProxy.trim()
+            prefs[Keys.MAINTENANCE_ENABLED] = config.maintenanceEnabled
+            prefs[Keys.TELEGRAM_CHANNEL_URL] = config.telegramChannelUrl.trim()
+            prefs[Keys.MAINTENANCE_MESSAGE] = config.maintenanceMessage.trim()
+                .ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
         }
     }
 

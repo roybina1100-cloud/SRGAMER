@@ -251,7 +251,7 @@ fun SettingsConfigDialog(
                 Button(
                     onClick = {
                         onSave(
-                            SandboxConfig(
+                            currentConfig.copy(
                                 region = region,
                                 botCount = botCount,
                                 guildId = guildId.ifBlank { "3057112074" },
