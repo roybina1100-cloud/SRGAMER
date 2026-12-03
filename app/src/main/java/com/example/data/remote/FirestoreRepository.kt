@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.local.LicenseKeySummary
 import com.example.data.local.SandboxConfig
+import com.example.engine.WorkspaceProvisioner.Companion.CloudVaultUpdate
 import com.example.security.VaultCipher
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -382,6 +383,153 @@ class FirestoreRepository(
         isRevoked = revoked,
         note = VaultCipher.decryptText(note)
     )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeVaultModules(): Flow<List<CloudVaultUpdate>> {
+        val activeDb = db ?: return flowOf(emptyList())
+        val activeAuth = auth ?: return flowOf(emptyList())
+        return callbackFlow {
+            val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+                trySend(firebaseAuth.currentUser)
+            }
+            activeAuth.addAuthStateListener(listener)
+            trySend(activeAuth.currentUser)
+            awaitClose { activeAuth.removeAuthStateListener(listener) }
+        }.flatMapLatest { user ->
+            if (user == null || user.uid.isBlank()) {
+                flowOf(emptyList())
+            } else {
+                val uid = user.uid
+                val isBootstrappedAdmin = user.email == ADMIN_BOOTSTRAP_EMAIL && user.isEmailVerified
+                val query = if (isBootstrappedAdmin) {
+                    activeDb.collection("vault_modules")
+                } else {
+                    activeDb.collection("vault_modules").whereEqualTo("ownerId", uid)
+                }
+                val path = "vault_modules"
+                query.snapshots()
+                    .map { snapshot ->
+                        snapshot.documents.mapNotNull { doc ->
+                            val rec = doc.toObject(
+                                FirestoreVaultModule::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            ) ?: return@mapNotNull null
+                            val decName = VaultCipher.decryptText(rec.encryptedName)
+                            if (decName.isBlank()) return@mapNotNull null
+                            val decPayload = if (rec.deleted || rec.encryptedPayload.isEmpty()) {
+                                null
+                            } else {
+                                VaultCipher.decryptText(rec.encryptedPayload)
+                            }
+                            CloudVaultUpdate(
+                                fileName = decName,
+                                plainContent = decPayload,
+                                deleted = rec.deleted
+                            )
+                        }
+                    }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val exceptionToLog = firestoreError ?: (error as? Exception)
+                        if (exceptionToLog != null && activeAuth.currentUser?.uid == uid) {
+                            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                        }
+                        throw firestoreError ?: error
+                    }
+            }
+        }
+    }
+
+    suspend fun upsertVaultModule(fileName: String, plainContent: String): Result<Unit> {
+        val uid = currentUserIdOrNull()
+            ?: return Result.failure(IllegalStateException("Cloud sync not signed in"))
+        val slotId = VaultCipher.vaultSlotName(fileName).removeSuffix(".dat")
+        val path = "vault_modules/$slotId"
+        return try {
+            val encryptedName = VaultCipher.encryptText(fileName)
+            val encryptedPayload = if (plainContent.isEmpty()) "" else VaultCipher.encryptText(plainContent)
+            require(encryptedPayload.length <= 900_000) {
+                "Encrypted module exceeds 900 KB cloud sync limit (saved locally in encrypted vault)"
+            }
+            val docRef = db!!.collection("vault_modules").document(slotId)
+            val existing = docRef.get().await()
+            if (existing.exists()) {
+                docRef.update(
+                    mapOf(
+                        "ownerId" to (existing.getString("ownerId") ?: uid),
+                        "encryptedName" to encryptedName,
+                        "encryptedPayload" to encryptedPayload,
+                        "sizeBytes" to plainContent.length,
+                        "deleted" to false,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                docRef.set(
+                    mapOf(
+                        "ownerId" to uid,
+                        "encryptedName" to encryptedName,
+                        "encryptedPayload" to encryptedPayload,
+                        "sizeBytes" to plainContent.length,
+                        "deleted" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markVaultModuleDeleted(fileName: String): Result<Unit> {
+        val uid = currentUserIdOrNull()
+            ?: return Result.failure(IllegalStateException("Cloud sync not signed in"))
+        val slotId = VaultCipher.vaultSlotName(fileName).removeSuffix(".dat")
+        val path = "vault_modules/$slotId"
+        return try {
+            val encryptedName = VaultCipher.encryptText(fileName)
+            val docRef = db!!.collection("vault_modules").document(slotId)
+            val existing = docRef.get().await()
+            if (existing.exists()) {
+                docRef.update(
+                    mapOf(
+                        "ownerId" to (existing.getString("ownerId") ?: uid),
+                        "encryptedName" to encryptedName,
+                        "encryptedPayload" to "",
+                        "sizeBytes" to 0,
+                        "deleted" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                docRef.set(
+                    mapOf(
+                        "ownerId" to uid,
+                        "encryptedName" to encryptedName,
+                        "encryptedPayload" to "",
+                        "sizeBytes" to 0,
+                        "deleted" to true,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
 
     companion object {
         private const val ADMIN_BOOTSTRAP_EMAIL = "roybina1100@gmail.com"

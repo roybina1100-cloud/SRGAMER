@@ -80,10 +80,31 @@ class WorkspaceProvisioner(private val context: Context) {
         "httpx" to "OkHttp HTTP/2 Async",
         "aiohttp" to "Kotlin Coroutines + OkHttp",
         "pycryptodome" to "JCA AES-128-CBC + HMAC-SHA256",
+        "cryptography" to "JCA AES-GCM + X.509 Engine",
         "protobuf" to "ProtoWireCodec Native",
         "protobuf-decoder" to "ProtoWireCodec Wire Inspector",
         "google-play-scraper" to "Version Resolver (ver.php)",
-        "colorama" to "ANSI Console Renderer"
+        "colorama" to "ANSI Console Renderer",
+        "pysocks" to "SOCKS4/SOCKS5 Proxy Tunnel",
+        "websockets" to "OkHttp WebSocket Engine",
+        "pyjwt" to "JWT HS256/RS256 Verifier"
+    )
+
+    private val importPackageAliases: Map<String, String> = mapOf(
+        "requests" to "requests",
+        "urllib3" to "urllib3",
+        "httpx" to "httpx",
+        "aiohttp" to "aiohttp",
+        "Crypto" to "pycryptodome",
+        "Cryptodome" to "pycryptodome",
+        "cryptography" to "cryptography",
+        "google.protobuf" to "protobuf",
+        "protobuf_decoder" to "protobuf-decoder",
+        "google_play_scraper" to "google-play-scraper",
+        "colorama" to "colorama",
+        "socks" to "pysocks",
+        "websockets" to "websockets",
+        "jwt" to "pyjwt"
     )
 
     private fun ensureVaultDirectories() {
@@ -192,21 +213,7 @@ class WorkspaceProvisioner(private val context: Context) {
             }
         }
         saveManifestNames(installed.toSet())
-
-        val reqText = readWorkspaceFile("requirements.txt")
-        val reqLines = if (!reqText.isNullOrBlank()) {
-            reqText.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
-        } else {
-            nativeRequirementMap.keys.toList()
-        }
-
-        val reqStatuses = reqLines.map { pkg ->
-            RequirementStatus(
-                packageName = pkg,
-                nativeRuntimeModule = nativeRequirementMap[pkg] ?: "Built-in Runtime Module",
-                installed = true
-            )
-        }
+        val reqStatuses = ensureAndBuildRequirementStatuses(installed)
 
         WorkspaceReport(
             workspaceDir = workspaceDir.absolutePath,
@@ -214,6 +221,58 @@ class WorkspaceProvisioner(private val context: Context) {
             requirements = reqStatuses,
             missingFiles = missing
         )
+    }
+
+    /**
+     * Scans all encrypted .py scripts and requirements.txt, automatically installs missing
+     * mapped dependencies into requirements.txt inside the encrypted vault, and resolves statuses.
+     */
+    private fun ensureAndBuildRequirementStatuses(installedFiles: List<String>): List<RequirementStatus> {
+        val existingReqLines = readWorkspaceFile("requirements.txt")
+            ?.lines()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() && !it.startsWith("#") }
+            ?.toMutableSet()
+            ?: linkedSetOf()
+
+        val detectedFromScripts = linkedSetOf<String>()
+        for (name in installedFiles) {
+            if (!name.endsWith(".py", ignoreCase = true)) continue
+            val source = readWorkspaceFile(name) ?: continue
+            for ((importKey, pkgName) in importPackageAliases) {
+                if (source.contains("import $importKey") || source.contains("from $importKey")) {
+                    detectedFromScripts += pkgName
+                }
+            }
+        }
+
+        val missingPackages = detectedFromScripts.filterNot { it in existingReqLines }
+        if (missingPackages.isNotEmpty() || readWorkspaceFile("requirements.txt") == null) {
+            val merged = (existingReqLines + detectedFromScripts).ifEmpty {
+                nativeRequirementMap.keys.take(9)
+            }
+            writeWorkspaceFile(
+                fileName = "requirements.txt",
+                content = merged.joinToString("\n") + "\n",
+                markModified = false
+            )
+            existingReqLines.clear()
+            existingReqLines.addAll(merged)
+        }
+
+        val finalLines = if (existingReqLines.isNotEmpty()) {
+            existingReqLines.toList()
+        } else {
+            nativeRequirementMap.keys.take(9)
+        }
+
+        return finalLines.map { pkg ->
+            RequirementStatus(
+                packageName = pkg,
+                nativeRuntimeModule = nativeRequirementMap[pkg] ?: "Built-in Kotlin Runtime Adapter",
+                installed = true
+            )
+        }
     }
 
     fun listAllKnownNamesSync(): List<String> {
@@ -361,6 +420,54 @@ class WorkspaceProvisioner(private val context: Context) {
         provisionWorkspace()
     }
 
+    /**
+     * Applies AES-256-GCM encrypted online updates received from Firestore without ever
+     * persisting unencrypted copies on storage.
+     */
+    suspend fun applyCloudVaultUpdates(
+        updates: List<CloudVaultUpdate>
+    ): Int = withContext(Dispatchers.IO) {
+        if (updates.isEmpty()) return@withContext 0
+        ensureVaultDirectories()
+        val names = loadManifestNames().toMutableSet()
+        val mods = loadModifiedFlags().toMutableSet()
+        val deleted = loadDeletedFlags().toMutableSet()
+        var appliedCount = 0
+
+        for (item in updates) {
+            val safeName = sanitizeSafeFileName(item.fileName) ?: continue
+            val slot = VaultCipher.vaultSlotName(safeName)
+            if (item.deleted) {
+                deleteSlotEverywhere(slot)
+                names.remove(safeName)
+                mods.remove(safeName)
+                if (expectedAssetFiles.contains(safeName)) {
+                    deleted += safeName
+                }
+                appliedCount++
+            } else {
+                val content = item.plainContent ?: continue
+                val currentLocal = readWorkspaceFile(safeName)
+                if (currentLocal != content) {
+                    writeEncryptedSlot(
+                        slot,
+                        VaultCipher.encryptBytes(content.toByteArray(StandardCharsets.UTF_8))
+                    )
+                    names += safeName
+                    mods += safeName
+                    deleted.remove(safeName)
+                    appliedCount++
+                }
+            }
+        }
+        if (appliedCount > 0) {
+            saveManifestNames(names)
+            saveModifiedFlags(mods)
+            saveDeletedFlags(deleted)
+        }
+        appliedCount
+    }
+
     private fun resolveDisplayName(uri: Uri): String? {
         runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -475,6 +582,12 @@ class WorkspaceProvisioner(private val context: Context) {
         data class ExtractedZipPayload(
             val extracted: Map<String, ByteArray>,
             val skipped: List<String>
+        )
+
+        data class CloudVaultUpdate(
+            val fileName: String,
+            val plainContent: String?,
+            val deleted: Boolean
         )
 
         fun isZipMagic(bytes: ByteArray): Boolean =

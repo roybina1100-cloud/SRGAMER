@@ -37,6 +37,21 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
       },
       "required": ["ownerId", "maxDevices", "durationMinutes", "firstActivatedAtMs", "expiresAtMs", "boundDevices", "revoked", "note", "createdAt", "updatedAt"]
+    },
+    "VaultModule": {
+      "title": "VaultModule",
+      "description": "AES-256-GCM encrypted vault script or config module synced online from Admin Panel.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Uploader Firebase UID" },
+        "encryptedName": { "type": "string", "description": "AES-256-GCM encrypted module filename" },
+        "encryptedPayload": { "type": "string", "description": "AES-256-GCM encrypted file payload" },
+        "sizeBytes": { "type": "integer", "description": "Encrypted payload byte size" },
+        "deleted": { "type": "boolean", "description": "Whether module was removed by Admin" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on create" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["ownerId", "encryptedName", "encryptedPayload", "sizeBytes", "deleted", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -47,6 +62,10 @@
     "/licenses/{keyCode}": {
       "schema": { "$ref": "#/entities/LicenseRecord" },
       "description": "License keys synced across devices, never deleted unless explicitly deleted by admin."
+    },
+    "/vault_modules/{slotId}": {
+      "schema": { "$ref": "#/entities/VaultModule" },
+      "description": "Encrypted vault modules uploaded/edited via Admin Panel and synced online."
     }
   }
 }

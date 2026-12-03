@@ -246,6 +246,25 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
+            firestoreRepo.observeVaultModules()
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    if (currentAuthUid != null) {
+                        appendLog("⚠️ Cloud vault sync notice: ${e.localizedMessage ?: "Retry pending"}", LogSeverity.WARNING)
+                    }
+                }
+                .collect { cloudUpdates ->
+                    if (currentAuthUid == null || cloudUpdates.isEmpty()) {
+                        return@collect
+                    }
+                    val applied = provisioner.applyCloudVaultUpdates(cloudUpdates)
+                    if (applied > 0) {
+                        refreshVaultAfterAdminChange("☁ Online vault update synced ($applied file(s) • requirements auto-verified)")
+                    }
+                }
+        }
+
+        viewModelScope.launch {
             licenseManager.localKeysFlow.collect { keys ->
                 _uiState.update { it.copy(allAdminKeys = keys) }
                 val activeCode = _uiState.value.activeLicense?.keyCode
@@ -878,8 +897,10 @@ class MainViewModel(
         viewModelScope.launch {
             val res = provisioner.importSingleUri(uri)
             res.onSuccess { result ->
+                val onlineCount = pushVaultFilesOnline(result.extractedFiles)
+                val cloudNote = if (onlineCount > 0) " • synced $onlineCount online" else ""
                 refreshVaultAfterAdminChange(
-                    "Imported & encrypted ${result.extractedFiles.size} file(s): ${result.extractedFiles.joinToString()}"
+                    "Imported & encrypted ${result.extractedFiles.size} file(s): ${result.extractedFiles.joinToString()}$cloudNote"
                 )
             }.onFailure { err ->
                 _uiState.update {
@@ -898,8 +919,10 @@ class MainViewModel(
                 } else {
                     ""
                 }
+                val onlineCount = pushVaultFilesOnline(result.extractedFiles)
+                val cloudNote = if (onlineCount > 0) " • synced $onlineCount online" else ""
                 refreshVaultAfterAdminChange(
-                    "Extracted & encrypted ${result.extractedFiles.size} file(s)$skippedText — ready to run"
+                    "Extracted & encrypted ${result.extractedFiles.size} file(s)$skippedText$cloudNote — ready to run"
                 )
             }.onFailure { err ->
                 _uiState.update {
@@ -917,7 +940,9 @@ class MainViewModel(
         viewModelScope.launch {
             val ok = provisioner.writeWorkspaceFile(fileName, content, markModified = true)
             if (ok) {
-                refreshVaultAfterAdminChange("Saved & encrypted $fileName in vault")
+                val onlineCount = pushVaultFilesOnline(listOf(fileName))
+                val cloudNote = if (onlineCount > 0) " & updated online" else ""
+                refreshVaultAfterAdminChange("Saved & encrypted $fileName in vault$cloudNote")
             } else {
                 _uiState.update { it.copy(adminFileStatusMessage = "Failed to save $fileName") }
             }
@@ -928,7 +953,11 @@ class MainViewModel(
         viewModelScope.launch {
             val ok = provisioner.deleteWorkspaceFile(fileName)
             if (ok) {
-                refreshVaultAfterAdminChange("Deleted $fileName from encrypted vault & mirror")
+                if (currentAuthUid != null) {
+                    firestoreRepo.markVaultModuleDeleted(fileName)
+                }
+                val cloudNote = if (currentAuthUid != null) " & removed online" else ""
+                refreshVaultAfterAdminChange("Deleted $fileName from encrypted vault$cloudNote")
             } else {
                 _uiState.update { it.copy(adminFileStatusMessage = "Could not delete $fileName") }
             }
@@ -974,6 +1003,17 @@ class MainViewModel(
             }
             appendLog("🔄 Vault restored to ${report.installedFiles.size} default encrypted modules", LogSeverity.ACCENT)
         }
+    }
+
+    private suspend fun pushVaultFilesOnline(fileNames: List<String>): Int {
+        if (currentAuthUid == null || fileNames.isEmpty()) return 0
+        var synced = 0
+        for (name in fileNames.distinct()) {
+            val content = provisioner.readWorkspaceFile(name) ?: continue
+            val res = firestoreRepo.upsertVaultModule(name, content)
+            if (res.isSuccess) synced++
+        }
+        return synced
     }
 
     private suspend fun refreshVaultAfterAdminChange(statusMessage: String) {

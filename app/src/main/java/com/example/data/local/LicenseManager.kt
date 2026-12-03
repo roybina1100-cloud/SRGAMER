@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
 
 data class LicenseKeySummary(
@@ -68,18 +70,16 @@ class LicenseManager(
     }
 
     /**
-     * Validates hidden administrator access without exposing credentials in UI strings or logs.
+     * Validates hidden administrator access via salted SHA-256 constant-time hash comparison;
+     * zero plaintext credentials or reversible key bytes exist in APK bytecode or logs.
      */
     fun isValidAdminAuthorization(input: String): Boolean {
-        val expectedChars = intArrayOf(65, 68, 77, 73, 78, 45, 49, 50, 57, 56)
-        val expected = String(expectedChars, 0, expectedChars.size)
         val candidate = input.trim().uppercase()
-        if (candidate.length != expected.length) return false
-        var diff = 0
-        for (i in expected.indices) {
-            diff = diff or (candidate[i].code xor expected[i].code)
-        }
-        return diff == 0
+        if (candidate.isEmpty()) return false
+        val actualDigest = MessageDigest.getInstance("SHA-256")
+            .digest(("$ADMIN_SALT::$candidate").toByteArray(StandardCharsets.UTF_8))
+        val expectedDigest = hexToBytes(ADMIN_SHA256_HEX)
+        return MessageDigest.isEqual(actualDigest, expectedDigest)
     }
 
     suspend fun createLicenseKey(
@@ -347,6 +347,17 @@ class LicenseManager(
                 days > 0 -> String.format("%dd %02dh %02dm", days, hours, minutes)
                 hours > 0 -> String.format("%02d:%02d:%02d", hours, minutes, seconds)
                 else -> String.format("%02d:%02d", minutes, seconds)
+            }
+        }
+
+        private const val ADMIN_SALT = "sr_termhost_admin_vault_salt_9f3a"
+        private const val ADMIN_SHA256_HEX = "17406e2e6aab8ea48d87685023e3f5f9c5209f25fab3bf3ceefd0ec7bcf9fa1f"
+
+        private fun hexToBytes(hex: String): ByteArray {
+            val len = hex.length / 2
+            return ByteArray(len) { idx ->
+                val pos = idx * 2
+                hex.substring(pos, pos + 2).toInt(16).toByte()
             }
         }
     }

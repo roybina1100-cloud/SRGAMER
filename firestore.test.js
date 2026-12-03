@@ -186,3 +186,41 @@ test("Shadow fields and spoofed unverified admin email are rejected", async () =
     })
   );
 });
+
+test("Encrypted vault modules allow owner/admin sync and reject unauthenticated or foreign edits", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const past = new Date(Date.now() - 2000);
+  const slotId = "v_1234567890abcdef";
+
+  await assertFails(unauthDb.collection("vault_modules").doc(slotId).get());
+
+  await assertSucceeds(
+    aliceDb.collection("vault_modules").doc(slotId).set({
+      ownerId: ALICE_UID,
+      encryptedName: "enc1:main_py",
+      encryptedPayload: "enc1:ciphertext",
+      sizeBytes: 15,
+      deleted: false,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  await assertSucceeds(aliceDb.collection("vault_modules").where("ownerId", "==", ALICE_UID).get());
+  await assertFails(bobDb.collection("vault_modules").get());
+  await assertFails(
+    bobDb.collection("vault_modules").doc(slotId).update({
+      encryptedPayload: "enc1:tampered",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("vault_modules").doc(slotId).update({
+      encryptedPayload: "enc1:updated_ciphertext",
+      sizeBytes: 23,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});

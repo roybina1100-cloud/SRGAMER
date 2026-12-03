@@ -323,4 +323,13 @@ class SrTermHostUnitTest {
         )
         assertEquals(listOf("auto_deps.py", "homor_rudp.py", "br_engine.py", "guest_generator.py"), refs)
     }
+
+    @Test
+    fun adminHashVerificationWorksCleanly() {
+        val candidate = "admin-1298".trim().uppercase()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(("sr_termhost_admin_vault_salt_9f3a::$candidate").toByteArray(java.nio.charset.StandardCharsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        assertEquals("17406e2e6aab8ea48d87685023e3f5f9c5209f25fab3bf3ceefd0ec7bcf9fa1f", hex)
+    }
 }

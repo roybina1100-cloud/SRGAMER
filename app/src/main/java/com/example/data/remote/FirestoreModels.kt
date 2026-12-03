@@ -39,3 +39,16 @@ data class FirestoreLicenseRecord(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
+
+@Keep
+@IgnoreExtraProperties
+data class FirestoreVaultModule(
+    @DocumentId val id: String = "",
+    val ownerId: String = "",
+    val encryptedName: String = "",
+    val encryptedPayload: String = "",
+    val sizeBytes: Long = 0L,
+    val deleted: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)

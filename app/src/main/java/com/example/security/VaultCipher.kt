@@ -33,7 +33,12 @@ object VaultCipher {
             (maskedSeed[i] xor ((i * 37 + 0x5A) and 0xFF)).toByte()
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(raw)
-        SecretKeySpec(digest, "AES")
+        raw.fill(0)
+        SecretKeySpec(digest, "AES").also { digest.fill(0) }
+    }
+
+    fun secureWipe(data: ByteArray) {
+        data.fill(0)
     }
 
     fun vaultSlotName(originalFileName: String): String {

@@ -7,22 +7,25 @@ on:
     branches: [ "**" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "9.3.1"
 
@@ -151,22 +154,44 @@ jobs:
           done
 
       - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sr-termhost-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Upload Release APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sr-termhost-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
       - name: Upload Release AAB artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sr-termhost-release-aab
           path: app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
+
+      - name: Publish APKs to GitHub Releases
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/release-assets/SR-TermHost-release.apk"
+          cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/release-assets/SR-TermHost-debug.apk"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest \
+              "$RUNNER_TEMP/release-assets/SR-TermHost-release.apk" \
+              "$RUNNER_TEMP/release-assets/SR-TermHost-debug.apk" \
+              --clobber
+          else
+            gh release create latest \
+              "$RUNNER_TEMP/release-assets/SR-TermHost-release.apk" \
+              "$RUNNER_TEMP/release-assets/SR-TermHost-debug.apk" \
+              --title "SR TermHost Latest Build" \
+              --notes "Automated Android 7-17 APK build (v1/v2/v3 signed)."
+          fi
