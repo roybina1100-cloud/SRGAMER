@@ -20,7 +20,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
       - name: Accept Android SDK licenses & install SDK components
         shell: bash
@@ -42,8 +46,9 @@ jobs:
 
           if [ -n "$SDKMANAGER" ]; then
             set +o pipefail
-            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            (yes 2>/dev/null | "$SDKMANAGER" --licenses >/dev/null 2>&1) || true
             "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" || true
+            "$SDKMANAGER" --install "platforms;android-36.1" || true
           fi
 
       - name: Prepare signing keystore & environment config
@@ -56,16 +61,19 @@ jobs:
               keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
             fi
           fi
-          if [ ! -f .env ] && [ -f .env.example ]; then
-            cp .env.example .env
+          if [ ! -f .env ]; then
+            if [ -f .env.example ]; then
+              cp .env.example .env
+            else
+              touch .env
+            fi
           fi
-          chmod +x gradlew
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --tests "com.example.SrTermHostUnitTest" --no-daemon
+        run: gradle :app:testDebugUnitTest --tests "com.example.SrTermHostUnitTest" --no-daemon
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: gradle :app:assembleDebug --no-daemon
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
