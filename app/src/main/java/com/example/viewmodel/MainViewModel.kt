@@ -187,7 +187,8 @@ class MainViewModel(
 
             // Pre-warm automatic proxy route so it stays connected automatically
             val cfg = prefs.sandboxConfigFlow.first()
-            val prewarmedProxy = proxyManager.resolveWorkingProxy(cfg.proxyMode, cfg.customProxy)
+            val vaultProxies = com.example.engine.VaultScriptRuntime.parseVaultOverrides(provisioner).customProxies
+            val prewarmedProxy = proxyManager.resolveWorkingProxy(cfg.proxyMode, cfg.customProxy, vaultProxies)
             EngineRuntimeController.updateProxyLabel(prewarmedProxy.displayEndpoint)
 
             if (report.missingFiles.isNotEmpty()) {
@@ -868,7 +869,7 @@ class MainViewModel(
     }
 
     fun runAdminModule(fileName: String) {
-        if (fileName in setOf("main.py", "br_engine.py", "guest_generator.py")) {
+        if (fileName in setOf("main.py", "br_engine.py")) {
             _uiState.update {
                 it.copy(
                     showAdminPanelDialog = false,
@@ -877,10 +878,13 @@ class MainViewModel(
             }
             onStartClickedInternal(fileName)
         } else {
-            EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, _uiState.value.sandboxConfig)
             _uiState.update {
-                it.copy(adminFileStatusMessage = "Executed $fileName in RAM — check Live Console")
+                it.copy(
+                    showAdminPanelDialog = false,
+                    adminFileStatusMessage = "Running $fileName in Live Console..."
+                )
             }
+            EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, _uiState.value.sandboxConfig)
         }
     }
 

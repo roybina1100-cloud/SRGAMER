@@ -236,22 +236,32 @@ object EngineRuntimeController {
             val provisioner = WorkspaceProvisioner(appContext)
             val dataRepo = WorkspaceDataRepository(provisioner)
             val proxyManager = ProxyManager()
-            val proxy = proxyManager.resolveWorkingProxy(config.proxyMode, config.customProxy, ::appendLog)
+            val garenaEngine = GarenaAccountEngine(appContext, provisioner, dataRepo, proxyManager)
+            val runtimeOverrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
+            val proxy = proxyManager.resolveWorkingProxy(
+                mode = config.proxyMode,
+                customProxyRaw = config.customProxy,
+                extraVaultProxies = runtimeOverrides.customProxies,
+                onLog = ::appendLog
+            )
             _snapshot.update { it.copy(activeProxyLabel = proxy.displayEndpoint) }
 
             val ran = VaultScriptRuntime.executeVaultModule(
                 provisioner = provisioner,
                 fileName = fileName,
+                proxyManager = proxyManager,
                 httpClient = proxyManager.buildHttpClient(proxy),
-                onLog = ::appendLog
+                garenaEngine = garenaEngine,
+                config = config,
+                onLog = ::appendLog,
+                onProxyStatus = { label ->
+                    _snapshot.update { it.copy(activeProxyLabel = label) }
+                }
             )
             if (!ran) {
                 appendLog("⚠️ Module $fileName not found in encrypted vault.", LogSeverity.WARNING)
             } else {
-                val refreshedAccounts = dataRepo.loadAccounts()
-                if (refreshedAccounts.isNotEmpty()) {
-                    _dataUpdatedEvents.tryEmit(Unit)
-                }
+                _dataUpdatedEvents.tryEmit(Unit)
             }
         }
     }

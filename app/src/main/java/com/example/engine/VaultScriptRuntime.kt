@@ -1,11 +1,11 @@
 package com.example.engine
 
+import com.example.data.local.SandboxConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.InetSocketAddress
-import java.net.Socket
+import java.net.Proxy
 
 data class VaultRuntimeOverrides(
     val releaseVersion: String = "OB55",
@@ -22,6 +22,8 @@ data class VaultRuntimeOverrides(
     val defaultBio: String = "TELEGRAM @srgamerpro join for guild Glory",
     val clanIdOverride: String = "",
     val nickPrefix: String = "SR",
+    val defaultRegionOverride: String = "",
+    val defaultBotCountOverride: Int = 0,
     val brModeId: Int = 1,
     val brMapId: Int = 1,
     val startMatchIntervalMs: Long = 3000L,
@@ -36,8 +38,8 @@ data class VaultRuntimeOverrides(
  */
 object VaultScriptRuntime {
 
-    private val stringAssignRegex = Regex("""^\s*([A-Z][A-Z0-9_]{1,40})\s*=\s*["']([^"']+)["']""")
-    private val intAssignRegex = Regex("""^\s*([A-Z][A-Z0-9_]{1,40})\s*=\s*(\d+(?:\.\d+)?)""")
+    private val stringAssignRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]{0,40})\s*=\s*["']([^"']+)["']""")
+    private val intAssignRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]{0,40})\s*=\s*(\d+(?:\.\d+)?)""")
     private val printRegex = Regex("""^\s*print\((.+)\)\s*$""")
     private val urlRegex = Regex("""https?://[^\s"'`<>)}\]]+""")
     private val proxyEndpointRegex = Regex("""(?<!\d)(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})(?!\d)""")
@@ -57,6 +59,8 @@ object VaultScriptRuntime {
         var defaultBio = "TELEGRAM @srgamerpro join for guild Glory"
         var clanIdOverride = ""
         var nickPrefix = "SR"
+        var defaultRegionOverride = ""
+        var defaultBotCountOverride = 0
         var brModeId = 1
         var brMapId = 1
         var startMatchIntervalMs = 3000L
@@ -90,9 +94,21 @@ object VaultScriptRuntime {
                         "URL_MAJOR_REGISTER" -> if (value.startsWith("http")) urlMajorRegister = value
                         "URL_GETLOGIN_IND", "URL_GET_LOGIN_DATA" -> if (value.startsWith("http")) urlGetLoginData = value
                         "URL_JOIN_CLAN" -> if (value.startsWith("http")) urlJoinClan = value
-                        "DEFAULT_BIO" -> defaultBio = value
-                        "CLAN_ID", "AUTO_JOIN_CLAN_ID" -> if (value.all { it.isDigit() } && value.isNotEmpty()) clanIdOverride = value
-                        "NICK_PREFIX", "GEN_NAME_PREFIX" -> nickPrefix = value.trimEnd('_').ifBlank { "SR" }
+                        "DEFAULT_BIO", "BIO" -> defaultBio = value
+                        "CLAN_ID", "GUILD_ID", "AUTO_JOIN_CLAN_ID" -> {
+                            if (value.all { it.isDigit() } && value.isNotEmpty()) clanIdOverride = value
+                        }
+                        "PREFIX", "NICK_PREFIX", "GEN_NAME_PREFIX" -> {
+                            nickPrefix = value.trimEnd('_').ifBlank { "SR" }
+                        }
+                        "REGION", "SERVER_REGION", "DEFAULT_REGION" -> {
+                            val norm = when (value.uppercase()) {
+                                "IN", "IND" -> "IND"
+                                "BD", "SG", "ID", "BR", "TH", "VN", "TW" -> value.uppercase()
+                                else -> ""
+                            }
+                            if (norm.isNotEmpty()) defaultRegionOverride = norm
+                        }
                         "PROXY", "PROXY_URL", "CUSTOM_PROXY" -> customProxies += value
                     }
                 }
@@ -102,6 +118,16 @@ object VaultScriptRuntime {
                     val key = numMatch.groupValues[1].uppercase()
                     val rawNum = numMatch.groupValues[2]
                     when (key) {
+                        "CLAN_ID", "GUILD_ID", "AUTO_JOIN_CLAN_ID" -> {
+                            val digits = rawNum.substringBefore(".")
+                            if (digits.length >= 4) clanIdOverride = digits
+                        }
+                        "COUNT", "BOT_COUNT", "NUM_ACCOUNTS", "ACCOUNT_COUNT", "BATCH_SIZE" -> {
+                            val parsed = rawNum.toDoubleOrNull()?.toInt()
+                            if (parsed != null && parsed in 1..25) {
+                                defaultBotCountOverride = parsed
+                            }
+                        }
                         "BR_MODE_ID" -> brModeId = rawNum.toDoubleOrNull()?.toInt()?.coerceAtLeast(1) ?: brModeId
                         "BR_MAP_ID" -> brMapId = rawNum.toDoubleOrNull()?.toInt()?.coerceAtLeast(1) ?: brMapId
                         "START_MATCH_INTERVAL" -> {
@@ -111,7 +137,10 @@ object VaultScriptRuntime {
                     }
                 }
 
-                if (clean.contains("PROXY", ignoreCase = true) || name.contains("proxy", ignoreCase = true)) {
+                val isProxyLine = clean.contains("PROXY", ignoreCase = true) ||
+                    name.contains("proxy", ignoreCase = true) ||
+                    (name.endsWith(".txt", true) && clean.matches(Regex("""^((?:https?|socks[45]?)://)?[^\s:]+:\d{2,5}$""")))
+                if (isProxyLine) {
                     proxyEndpointRegex.findAll(clean).forEach { m ->
                         customProxies += m.groupValues[1]
                     }
@@ -141,6 +170,8 @@ object VaultScriptRuntime {
             defaultBio = defaultBio,
             clanIdOverride = clanIdOverride,
             nickPrefix = nickPrefix,
+            defaultRegionOverride = defaultRegionOverride,
+            defaultBotCountOverride = defaultBotCountOverride,
             brModeId = brModeId,
             brMapId = brMapId,
             startMatchIntervalMs = startMatchIntervalMs,
@@ -190,11 +221,15 @@ object VaultScriptRuntime {
         )
     }
 
-    fun executeVaultModule(
+    suspend fun executeVaultModule(
         provisioner: WorkspaceProvisioner,
         fileName: String,
+        proxyManager: ProxyManager,
         httpClient: OkHttpClient,
-        onLog: (String, LogSeverity) -> Unit
+        garenaEngine: GarenaAccountEngine? = null,
+        config: SandboxConfig = SandboxConfig(),
+        onLog: (String, LogSeverity) -> Unit,
+        onProxyStatus: ((String) -> Unit)? = null
     ): Boolean {
         val cleanName = fileName.trim()
         val content = provisioner.readWorkspaceFile(cleanName) ?: return false
@@ -204,6 +239,9 @@ object VaultScriptRuntime {
         if (cleanName.endsWith(".json", ignoreCase = true)) {
             return runJsonModule(cleanName, content, onLog)
         }
+
+        val fileOverrides = parseOverridesFromSources(mapOf(cleanName to content))
+        val vaultOverrides = parseVaultOverrides(provisioner)
 
         val vars = linkedMapOf<String, String>()
         val urls = linkedSetOf<String>()
@@ -221,7 +259,10 @@ object VaultScriptRuntime {
                 vars[m.groupValues[1]] = m.groupValues[2]
             }
             urlRegex.findAll(line).forEach { m ->
-                urls += m.value.trimEnd(',', ';', '.', '"', '\'')
+                val foundUrl = m.value.trimEnd(',', ';', '.', '"', '\'')
+                if (!foundUrl.contains("example.com", ignoreCase = true)) {
+                    urls += foundUrl
+                }
             }
             proxyEndpointRegex.findAll(line).forEach { m ->
                 endpoints += m.groupValues[1]
@@ -255,48 +296,88 @@ object VaultScriptRuntime {
             onLog("⚙ Parsed ${vars.size} config symbol(s): $summary", LogSeverity.SUCCESS)
         }
 
+        // If this is guest_generator.py or any Admin-uploaded guest generator script, run live generation!
+        val isGuestGeneratorScript = cleanName.equals("guest_generator.py", ignoreCase = true) ||
+            (cleanName.endsWith(".py", ignoreCase = true) && (
+                content.contains("guest:register") ||
+                    content.contains("AccountGenerator") ||
+                    content.contains("generate_batch") ||
+                    content.contains("MajorRegister")
+                ))
+
+        if (isGuestGeneratorScript && garenaEngine != null) {
+            val targetRegion = fileOverrides.defaultRegionOverride.ifBlank { config.region.ifBlank { "BD" } }
+            val targetCount = if (fileOverrides.defaultBotCountOverride > 0) {
+                fileOverrides.defaultBotCountOverride
+            } else {
+                config.botCount.coerceIn(1, 8)
+            }
+            val targetGuild = fileOverrides.clanIdOverride.ifBlank { config.guildId }
+            val mergedOverrides = vaultOverrides.copy(
+                releaseVersion = if (fileOverrides.releaseVersion != "OB55") fileOverrides.releaseVersion else vaultOverrides.releaseVersion,
+                gameVersion = if (fileOverrides.gameVersion != "1.132.21") fileOverrides.gameVersion else vaultOverrides.gameVersion,
+                nickPrefix = if (fileOverrides.nickPrefix != "SR") fileOverrides.nickPrefix else vaultOverrides.nickPrefix,
+                clanIdOverride = fileOverrides.clanIdOverride.ifBlank { vaultOverrides.clanIdOverride },
+                defaultBio = if (fileOverrides.defaultBio != "TELEGRAM @srgamerpro join for guild Glory") fileOverrides.defaultBio else vaultOverrides.defaultBio,
+                customProxies = (fileOverrides.customProxies + vaultOverrides.customProxies).distinct()
+            )
+            val created = garenaEngine.generateStandaloneBatch(
+                region = targetRegion,
+                requestedCount = targetCount,
+                guildId = targetGuild,
+                proxyMode = config.proxyMode,
+                customProxy = config.customProxy,
+                overrides = mergedOverrides,
+                onLog = onLog,
+                onProxyStatus = { label -> onProxyStatus?.invoke(label) }
+            )
+            onLog(
+                "✔ Finished '$cleanName' (${created.size}/$targetCount live accounts saved to encrypted vault)",
+                if (created.isNotEmpty()) LogSeverity.SUCCESS else LogSeverity.WARNING
+            )
+            return true
+        }
+
         var reachableCount = 0
+        if (endpoints.isNotEmpty()) {
+            val rawList = (fileOverrides.customProxies + endpoints).distinct().take(8)
+            onLog("🛰️ Verifying ${rawList.size} HTTPS CONNECT proxy endpoint(s)...", LogSeverity.INFO)
+            val verifiedProxies = proxyManager.probeEndpoints(rawList)
+            verifiedProxies.forEach { node ->
+                reachableCount++
+                onLog("✔ [$cleanName] HTTPS Tunnel READY: ${node.host}:${node.port} (${node.latencyMs}ms)", LogSeverity.SUCCESS)
+            }
+            if (verifiedProxies.isEmpty()) {
+                onLog("⚠️ [$cleanName] Listed proxy endpoint(s) blocked HTTPS CONNECT — auto failover will use direct/live pool", LogSeverity.WARNING)
+            }
+        }
+
+        val directClient by lazy { proxyManager.buildDirectHttpClient() }
         urls.take(4).forEach { url ->
             val t0 = System.currentTimeMillis()
-            val status = runCatching {
+            var status = runCatching {
                 val req = Request.Builder().url(url).get().build()
                 httpClient.newCall(req).execute().use { resp -> resp.code }
             }.getOrDefault(-1)
+
+            if (status !in 200..499 && httpClient.proxy != Proxy.NO_PROXY) {
+                status = runCatching {
+                    val req = Request.Builder().url(url).get().build()
+                    directClient.newCall(req).execute().use { resp -> resp.code }
+                }.getOrDefault(-1)
+            }
+
             val ms = System.currentTimeMillis() - t0
             if (status in 200..499) {
                 reachableCount++
                 onLog("🌐 [$cleanName] GET $url -> HTTP $status (${ms}ms)", LogSeverity.SUCCESS)
             } else {
-                onLog("⚠️ [$cleanName] Endpoint check failed: $url", LogSeverity.WARNING)
-            }
-        }
-
-        endpoints.take(3).forEach { ep ->
-            val parts = ep.split(":")
-            if (parts.size == 2) {
-                val host = parts[0]
-                val port = parts[1].toIntOrNull()
-                if (port != null) {
-                    val t0 = System.currentTimeMillis()
-                    val ok = runCatching {
-                        Socket().use { s ->
-                            s.connect(InetSocketAddress(host, port), 1600)
-                            true
-                        }
-                    }.getOrDefault(false)
-                    val ms = System.currentTimeMillis() - t0
-                    if (ok) {
-                        reachableCount++
-                        onLog("🛰️ [$cleanName] TCP $ep OPEN (${ms}ms)", LogSeverity.SUCCESS)
-                    } else {
-                        onLog("⚠️ [$cleanName] TCP $ep unreachable", LogSeverity.WARNING)
-                    }
-                }
+                onLog("⚠️ [$cleanName] Endpoint check unreachable: $url", LogSeverity.WARNING)
             }
         }
 
         onLog(
-            "✔ Finished '$cleanName' (Vars: ${vars.size}, Live endpoints verified: $reachableCount)",
+            "✔ Finished '$cleanName' (Symbols: ${vars.size}, Live endpoints verified: $reachableCount)",
             LogSeverity.SUCCESS
         )
         return true

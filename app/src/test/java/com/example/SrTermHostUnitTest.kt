@@ -53,6 +53,17 @@ class SrTermHostUnitTest {
         val parsed = manager.parseCustomProxy("http://103.152.112.162:8080")
         assertEquals("103.152.112.162", parsed?.host)
         assertEquals(8080, parsed?.port)
+        assertEquals(java.net.Proxy.Type.HTTP, parsed?.type)
+
+        val socks = manager.parseCustomProxy("socks5://user:pass@43.134.68.153:1080")
+        assertEquals("43.134.68.153", socks?.host)
+        assertEquals(1080, socks?.port)
+        assertEquals(java.net.Proxy.Type.SOCKS, socks?.type)
+
+        val plain = manager.parseCustomProxy("103.174.102.127:3128")
+        assertEquals("103.174.102.127", plain?.host)
+        assertEquals(3128, plain?.port)
+
         assertNull(manager.parseCustomProxy("invalid_proxy"))
     }
 
@@ -131,16 +142,24 @@ class SrTermHostUnitTest {
         val sources = mapOf(
             "custom_cfg.py" to """
                 RELEASE_VERSION = "OB56"
-                NICK_PREFIX = "PRO_"
+                prefix = "PRO_"
+                region = "ind"
+                bot_count = 6
+                guild_id = 3057112074
                 PROXY = "103.152.112.162:8080"
                 URL_MAJOR_LOGIN = "https://custom.login.example/MajorLogin"
                 START_MATCH_INTERVAL = 2
-            """.trimIndent()
+            """.trimIndent(),
+            "proxies.txt" to "43.134.68.153:3128\n"
         )
         val overrides = VaultScriptRuntime.parseOverridesFromSources(sources)
         assertEquals("OB56", overrides.releaseVersion)
         assertEquals("PRO", overrides.nickPrefix)
+        assertEquals("IND", overrides.defaultRegionOverride)
+        assertEquals(6, overrides.defaultBotCountOverride)
+        assertEquals("3057112074", overrides.clanIdOverride)
         assertTrue(overrides.customProxies.contains("103.152.112.162:8080"))
+        assertTrue(overrides.customProxies.contains("43.134.68.153:3128"))
         assertEquals("https://custom.login.example/MajorLogin", overrides.urlMajorLogin)
         assertEquals(2000L, overrides.startMatchIntervalMs)
     }
@@ -179,5 +198,43 @@ class SrTermHostUnitTest {
         assertEquals(0x5A.toByte(), helloPkt[0])
         val expectedCrc = GarenaPacketCodec.crc7(helloPkt, 2).toByte()
         assertEquals(expectedCrc, helloPkt[1])
+    }
+
+    @Test
+    fun garenaLoginPayloadsMatchBdAndIndProfiles() {
+        val (bdLoginEnc, bdDataEnc) = GarenaPacketCodec.buildLoginAndDataPayloads(
+            accessToken = "acc_tok",
+            openId = "open_id_bd",
+            gameVersion = "1.132.21",
+            langCode = "bn",
+            region = "BD",
+            clientIp = "103.145.210.12",
+            deviceId = "Google|bd-123",
+            vercfgSign = "1.ca0297f5195a4bdf"
+        )
+        val bdFields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(bdLoginEnc))
+        assertFalse(bdFields.containsKey(26))
+        assertEquals(1666L, bdFields[12])
+        assertEquals(750L, bdFields[13])
+        assertEquals("1.ca0297f5195a4bdf", String(bdFields[107] as ByteArray))
+
+        val bdDataFields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(bdDataEnc))
+        assertEquals("0", String(bdDataFields[99] as ByteArray))
+        assertEquals(1L, bdDataFields[103])
+
+        val (indLoginEnc, _) = GarenaPacketCodec.buildLoginAndDataPayloads(
+            accessToken = "acc_tok_in",
+            openId = "open_id_in",
+            gameVersion = "1.134.21",
+            langCode = "hi",
+            region = "IND",
+            clientIp = "103.212.144.20",
+            deviceId = "Google|ind-123",
+            vercfgSign = "1.763c4ba554933976"
+        )
+        val indFields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(indLoginEnc))
+        assertEquals("IND", String(indFields[26] as ByteArray))
+        assertTrue(String(indFields[74] as ByteArray).contains("com.garena.game.ffi"))
+        assertEquals("1.763c4ba554933976", String(indFields[107] as ByteArray))
     }
 }

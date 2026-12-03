@@ -91,7 +91,7 @@ class CommandProcessor(
             "start", "run" -> onStartRequested(arg.takeIf { it.isNotBlank() })
             "python", "python3" -> {
                 val target = arg.ifBlank { null }
-                if (target != null && target !in setOf("main.py", "br_engine.py", "guest_generator.py")) {
+                if (target != null && target !in setOf("main.py", "br_engine.py")) {
                     onRunStandaloneScript(target)
                 } else {
                     onStartRequested(target ?: "main.py")

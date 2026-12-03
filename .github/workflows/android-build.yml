@@ -51,16 +51,36 @@ jobs:
             "$SDKMANAGER" --install "platforms;android-36.1" || true
           fi
 
-      - name: Prepare signing keystore & environment config
+      - name: Prepare signing keystores & environment config
         shell: bash
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
               base64 -d debug.keystore.base64 > debug.keystore
             else
-              keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+              keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
             fi
           fi
+
+          RELEASE_KEYSTORE="$RUNNER_TEMP/my-upload-key.jks"
+          rm -f "$RELEASE_KEYSTORE"
+          STORE_PASS="${SECRET_STORE_PASS:-srtermhost_release_pass}"
+          KEY_PASS="${SECRET_KEY_PASS:-srtermhost_release_pass}"
+
+          if [ -n "$SECRET_KEYSTORE_B64" ]; then
+            echo "$SECRET_KEYSTORE_B64" | base64 -d > "$RELEASE_KEYSTORE"
+          else
+            keytool -genkeypair -v -keystore "$RELEASE_KEYSTORE" -storepass "$STORE_PASS" -alias upload -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SR TermHost,O=SR,C=IN"
+          fi
+
+          echo "KEYSTORE_PATH=$RELEASE_KEYSTORE" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+
           if [ ! -f .env ]; then
             if [ -f .env.example ]; then
               cp .env.example .env
@@ -72,12 +92,26 @@ jobs:
       - name: Run unit tests
         run: gradle :app:testDebugUnitTest --tests "com.example.SrTermHostUnitTest" --no-daemon
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Build Debug & Release APKs and Release AAB
+        run: gradle :app:assembleDebug :app:assembleRelease :app:bundleRelease --no-daemon
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: sr-termhost-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sr-termhost-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload Release AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sr-termhost-release-aab
+          path: app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
