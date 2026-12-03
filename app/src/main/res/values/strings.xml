@@ -1,0 +1,91 @@
+<resources>
+    <string name="app_name">SR TermHost</string>
+    <string name="header_title">SR TERMHOST</string>
+    <string name="status_ready">Ready</string>
+    <string name="status_running">Running</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="console_title">LIVE CONSOLE</string>
+    <string name="console_state_idle">IDLE</string>
+    <string name="console_state_running">RUNNING</string>
+    <string name="console_state_stopped">STOPPED</string>
+    <string name="console_initial_line">$ ready - tap START</string>
+    <string name="sandbox_prefix">SANDBOX: %1$s</string>
+    <string name="key_locked">KEY LOCKED</string>
+    <string name="key_active">KEY ACTIVE</string>
+    <string name="hud_button">HUD</string>
+    <string name="footer_brand">SR • AI-24/7</string>
+    <string name="action_start">START</string>
+    <string name="action_stop">STOP</string>
+    <string name="action_restart">RESTART</string>
+    <string name="command_hint">Enter Termux command...</string>
+    <string name="cd_terminal_icon">SR TermHost icon</string>
+    <string name="cd_settings">Open settings</string>
+    <string name="cd_lock_status">License lock status</string>
+    <string name="cd_send_command">Send command</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_copy">Copy to clipboard</string>
+    <string name="cd_delete">Revoke and delete key</string>
+
+    <!-- License Dialog -->
+    <string name="license_dialog_title">LICENSE KEY VERIFICATION</string>
+    <string name="license_dialog_subtitle">Enter a valid license key to unlock bot execution and sandbox tools.</string>
+    <string name="license_input_label">License Key</string>
+    <string name="license_input_placeholder">SR-XXXX-XXXX-XXXX-XXXX</string>
+    <string name="license_verify_button">VERIFY &amp; UNLOCK</string>
+    <string name="license_active_banner">License Active</string>
+    <string name="license_deactivate_button">LOCK SESSION</string>
+    <string name="license_remaining_label">Time Left</string>
+    <string name="license_devices_label">Devices Bound</string>
+    <string name="license_device_id_label">Device ID</string>
+
+    <!-- Settings & Admin Access -->
+    <string name="settings_title">SANDBOX CONFIGURATION</string>
+    <string name="settings_region_label">Target Region</string>
+    <string name="settings_squad_size_label">Bot Identities</string>
+    <string name="settings_guild_id_label">Target Guild ID</string>
+    <string name="settings_auto_recover_label">Auto-Fallback to Verified Pool</string>
+    <string name="settings_auto_recover_desc">Automatically recover with bundled accounts if Garena rate-limits registration</string>
+    <string name="settings_workspace_files_label">Bundled Workspace &amp; Requirements</string>
+    <string name="settings_admin_access_button">Admin Access</string>
+    <string name="settings_save_button">SAVE CONFIG</string>
+
+    <!-- Admin Access & Panel -->
+    <string name="admin_gate_title">ADMIN AUTHENTICATION</string>
+    <string name="admin_gate_subtitle">Enter administrator authorization key to manage license keys.</string>
+    <string name="admin_gate_key_label">Authorization Key</string>
+    <string name="admin_gate_unlock">AUTHORIZE</string>
+    <string name="admin_gate_invalid">Invalid authorization key</string>
+    <string name="admin_panel_title">ADMIN LICENSE CONSOLE</string>
+    <string name="admin_max_devices_label">Max Devices (Min 1)</string>
+    <string name="admin_expiry_duration_label">Expiry Duration (Min 1 Minute)</string>
+    <string name="admin_custom_label">Custom</string>
+    <string name="admin_custom_devices_hint">Devices</string>
+    <string name="admin_custom_duration_hint">Duration</string>
+    <string name="admin_note_label">Key Label (Optional)</string>
+    <string name="admin_note_hint">e.g. VIP Squad Client</string>
+    <string name="admin_generate_button">GENERATE LICENSE KEY</string>
+    <string name="admin_issued_keys_title">Issued License Keys</string>
+    <string name="admin_no_keys">No license keys generated yet.</string>
+    <string name="admin_key_copied">License key copied</string>
+    <string name="admin_reset_button">Reset</string>
+    <string name="admin_key_reset_done">License key reset cleanly</string>
+    <string name="admin_tab_keys">License Keys</string>
+    <string name="admin_tab_files">Vault Files &amp; ZIP</string>
+    <string name="admin_upload_zip">Upload ZIP</string>
+    <string name="admin_upload_file">Upload File</string>
+    <string name="admin_restore_defaults">Restore Default Files</string>
+    <string name="admin_edit_code_title">EDIT MODULE</string>
+    <string name="admin_save_code">SAVE MODULE</string>
+
+    <!-- Proxy & Settings -->
+    <string name="settings_proxy_mode_label">Proxy Routing</string>
+    <string name="settings_custom_proxy_label">Custom Proxy (host:port)</string>
+    <string name="settings_custom_proxy_hint">e.g. 103.152.112.162:80</string>
+
+    <!-- HUD -->
+    <string name="hud_title">LIVE SQUAD &amp; CLAN HUD</string>
+    <string name="hud_tab_squad">SQUAD</string>
+    <string name="hud_tab_accounts">ACCOUNTS</string>
+    <string name="hud_tab_clans">CLANS</string>
+    <string name="hud_tab_deps">FILES &amp; DEPS</string>
+</resources>

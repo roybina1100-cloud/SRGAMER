@@ -1,0 +1,49 @@
+{
+  "entities": {
+    "UserConfig": {
+      "title": "UserConfig",
+      "description": "Per-user sandbox, proxy, and squad automation preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Authenticated Firebase UID" },
+        "region": { "type": "string", "description": "Target region (IND or BD)" },
+        "botCount": { "type": "integer", "description": "Number of bot identities" },
+        "guildId": { "type": "string", "description": "Target clan or guild numeric ID" },
+        "proxyMode": { "type": "string", "description": "Proxy routing mode (AUTO, CUSTOM, DIRECT)" },
+        "customProxy": { "type": "string", "description": "Optional custom host:port proxy" },
+        "autoFallback": { "type": "boolean", "description": "Fallback to verified pool when rate limited" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on create" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["userId", "region", "botCount", "guildId", "proxyMode", "autoFallback", "createdAt", "updatedAt"]
+    },
+    "LicenseRecord": {
+      "title": "LicenseRecord",
+      "description": "Cloud-synced license key with device binding, expiry, reset, and admin delete support.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Creator Firebase UID" },
+        "maxDevices": { "type": "integer", "description": "Maximum allowed devices (>= 1)" },
+        "durationMinutes": { "type": "integer", "description": "Validity duration in minutes (>= 1)" },
+        "firstActivatedAtMs": { "type": "integer", "description": "Epoch ms of first activation or 0 if unused" },
+        "expiresAtMs": { "type": "integer", "description": "Epoch ms of expiry or 0 if unused" },
+        "boundDevices": { "type": "array", "description": "List of bound device IDs" },
+        "revoked": { "type": "boolean", "description": "Whether license is revoked by admin" },
+        "note": { "type": "string", "description": "Optional client label" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on create" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["ownerId", "maxDevices", "durationMinutes", "firstActivatedAtMs", "expiresAtMs", "boundDevices", "revoked", "note", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserConfig" },
+      "description": "User sandbox and proxy configuration document."
+    },
+    "/licenses/{keyCode}": {
+      "schema": { "$ref": "#/entities/LicenseRecord" },
+      "description": "License keys synced across devices, never deleted unless explicitly deleted by admin."
+    }
+  }
+}

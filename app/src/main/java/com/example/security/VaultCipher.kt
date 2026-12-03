@@ -1,0 +1,100 @@
+package com.example.security
+
+import android.util.Base64
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * AES-256-GCM vault cipher used to protect bundled modules, local workspace state,
+ * and hidden backend payload fields.
+ */
+object VaultCipher {
+
+    private const val MAGIC_HEADER = "SRVT"
+    private const val IV_BYTES = 12
+    private const val TAG_BITS = 128
+    private const val STRING_PREFIX = "enc1:"
+
+    private val maskedSeed = intArrayOf(
+        41, 214, 186, 133, 60, 155, 99, 82,
+        227, 99, 245, 22, 4, 161, 37, 56,
+        162, 62, 154, 51, 169, 48, 72, 153,
+        92, 238, 97, 247, 36, 84, 149, 191
+    )
+
+    private val random = SecureRandom()
+
+    private val aesKeySpec: SecretKeySpec by lazy {
+        val raw = ByteArray(maskedSeed.size) { i ->
+            (maskedSeed[i] xor ((i * 37 + 0x5A) and 0xFF)).toByte()
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw)
+        SecretKeySpec(digest, "AES")
+    }
+
+    fun vaultSlotName(originalFileName: String): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(originalFileName.toByteArray(StandardCharsets.UTF_8))
+        val hex = hash.joinToString("") { "%02x".format(it) }
+        return "v_${hex.take(16)}.dat"
+    }
+
+    fun encryptBytes(plain: ByteArray): ByteArray {
+        val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, aesKeySpec, GCMParameterSpec(TAG_BITS, iv))
+        val encrypted = cipher.doFinal(plain)
+        val header = MAGIC_HEADER.toByteArray(StandardCharsets.US_ASCII)
+        return ByteArray(header.size + iv.size + encrypted.size).apply {
+            System.arraycopy(header, 0, this, 0, header.size)
+            System.arraycopy(iv, 0, this, header.size, iv.size)
+            System.arraycopy(encrypted, 0, this, header.size + iv.size, encrypted.size)
+        }
+    }
+
+    fun decryptBytes(blob: ByteArray): ByteArray {
+        val headerLen = MAGIC_HEADER.length
+        if (blob.size <= headerLen + IV_BYTES + 16) {
+            return blob
+        }
+        val header = String(blob, 0, headerLen, StandardCharsets.US_ASCII)
+        if (header != MAGIC_HEADER) {
+            return blob
+        }
+        val iv = blob.copyOfRange(headerLen, headerLen + IV_BYTES)
+        val payload = blob.copyOfRange(headerLen + IV_BYTES, blob.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, aesKeySpec, GCMParameterSpec(TAG_BITS, iv))
+        return cipher.doFinal(payload)
+    }
+
+    fun encryptText(plainText: String): String {
+        if (plainText.isEmpty() || plainText.startsWith(STRING_PREFIX)) return plainText
+        val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, aesKeySpec, GCMParameterSpec(TAG_BITS, iv))
+        val ct = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
+        val combined = ByteArray(iv.size + ct.size).apply {
+            System.arraycopy(iv, 0, this, 0, iv.size)
+            System.arraycopy(ct, 0, this, iv.size, ct.size)
+        }
+        return STRING_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    fun decryptText(encoded: String): String {
+        if (!encoded.startsWith(STRING_PREFIX)) return encoded
+        return runCatching {
+            val combined = Base64.decode(encoded.removePrefix(STRING_PREFIX), Base64.NO_WRAP)
+            if (combined.size <= IV_BYTES + 16) return encoded
+            val iv = combined.copyOfRange(0, IV_BYTES)
+            val ct = combined.copyOfRange(IV_BYTES, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, aesKeySpec, GCMParameterSpec(TAG_BITS, iv))
+            String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+        }.getOrDefault(encoded)
+    }
+}

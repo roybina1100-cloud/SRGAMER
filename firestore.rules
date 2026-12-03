@@ -1,0 +1,126 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          request.auth.token.email == 'roybina1100@gmail.com' &&
+          request.auth.token.email_verified == true
+        )
+      );
+    }
+
+    function isValidUserConfig(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.region is string && data.region in ['IND', 'BD'] &&
+             data.botCount is int && data.botCount >= 1 && data.botCount <= 25 &&
+             data.guildId is string && data.guildId.size() >= 1 && data.guildId.size() <= 256 &&
+             data.proxyMode is string && data.proxyMode in ['AUTO', 'CUSTOM', 'DIRECT'] &&
+             (!('customProxy' in data) || (data.customProxy is string && data.customProxy.size() <= 512)) &&
+             data.autoFallback is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLicense(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.maxDevices is int && data.maxDevices >= 1 && data.maxDevices <= 1000 &&
+             data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 5256000 &&
+             data.firstActivatedAtMs is int && data.firstActivatedAtMs >= 0 &&
+             data.expiresAtMs is int && data.expiresAtMs >= 0 &&
+             data.boundDevices is list && data.boundDevices.size() <= 1000 &&
+             (data.boundDevices.size() == 0 || data.boundDevices[0] is string) &&
+             data.revoked is bool &&
+             data.note is string && data.note.size() <= 512 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get, list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'region', 'botCount', 'guildId', 'proxyMode', 'autoFallback', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'region', 'botCount', 'guildId', 'proxyMode', 'customProxy', 'autoFallback', 'createdAt', 'updatedAt']) &&
+                       isValidUserConfig(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidUserConfig(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['region', 'botCount', 'guildId', 'proxyMode', 'customProxy', 'autoFallback', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    match /licenses/{keyCode} {
+      // Exact key lookup allowed for any signed-in device verifying a known license key
+      allow get: if isSignedIn() && isValidId(keyCode);
+
+      // List strictly scoped to owner or bootstrapped admin (no blanket list)
+      allow list: if isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(keyCode) &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().keys().hasAll(['ownerId', 'maxDevices', 'durationMinutes', 'firstActivatedAtMs', 'expiresAtMs', 'boundDevices', 'revoked', 'note', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'maxDevices', 'durationMinutes', 'firstActivatedAtMs', 'expiresAtMs', 'boundDevices', 'revoked', 'note', 'createdAt', 'updatedAt']) &&
+                       isValidLicense(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(keyCode) &&
+                       isValidLicense(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Admin or key creator can reset boundDevices/timers, toggle revoked, or edit limits/note
+                         (
+                           (isAdmin() || existing().ownerId == request.auth.uid) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['boundDevices', 'firstActivatedAtMs', 'expiresAtMs', 'revoked', 'maxDevices', 'durationMinutes', 'note', 'updatedAt'])
+                         ) ||
+                         // Client device activation: cannot change limits, revoked state, remove existing devices, or exceed maxDevices
+                         (
+                           !existing().revoked &&
+                           incoming().revoked == existing().revoked &&
+                           incoming().maxDevices == existing().maxDevices &&
+                           incoming().durationMinutes == existing().durationMinutes &&
+                           incoming().note == existing().note &&
+                           incoming().boundDevices.hasAll(existing().boundDevices) &&
+                           incoming().boundDevices.size() <= existing().maxDevices &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['boundDevices', 'firstActivatedAtMs', 'expiresAtMs', 'updatedAt'])
+                         )
+                       );
+
+      // Keys are never deleted by users/expiry; only explicit admin/creator delete is permitted
+      allow delete: if isValidId(keyCode) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
+    }
+  }
+}
