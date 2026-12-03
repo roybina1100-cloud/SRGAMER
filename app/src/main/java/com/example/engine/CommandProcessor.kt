@@ -11,7 +11,8 @@ class CommandProcessor(
         config: SandboxConfig,
         isUnlocked: Boolean,
         onLog: (String, LogSeverity) -> Unit,
-        onStartRequested: () -> Unit,
+        onStartRequested: (targetScriptName: String?) -> Unit,
+        onRunStandaloneScript: (fileName: String) -> Unit,
         onStopRequested: () -> Unit,
         onRestartRequested: () -> Unit,
         onClearConsole: () -> Unit,
@@ -23,16 +24,17 @@ class CommandProcessor(
 
         val parts = cmd.split(Regex("\\s+"))
         val head = parts.first().lowercase()
-        val arg = parts.drop(1).joinToString(" ")
+        val arg = parts.drop(1).joinToString(" ").trim()
 
         when (head) {
             "help", "?" -> {
                 onLog("Available commands:", LogSeverity.ACCENT)
-                onLog("  ls             - check encrypted vault module status", LogSeverity.INFO)
-                onLog("  pip list       - verify requirements & runtime modules", LogSeverity.INFO)
-                onLog("  accounts       - list verified guest accounts", LogSeverity.INFO)
-                onLog("  clans / glory  - show clan glory stats & history", LogSeverity.INFO)
-                onLog("  verify <KEY>   - activate a license key", LogSeverity.INFO)
+                onLog("  ls                  - check encrypted vault modules", LogSeverity.INFO)
+                onLog("  pip list            - verify requirements & runtime modules", LogSeverity.INFO)
+                onLog("  python <file.py>    - execute uploaded/bundled script module", LogSeverity.INFO)
+                onLog("  accounts            - list verified guest accounts", LogSeverity.INFO)
+                onLog("  clans / glory       - show clan glory stats & history", LogSeverity.INFO)
+                onLog("  verify <KEY>        - activate a license key", LogSeverity.INFO)
                 onLog("  start / stop / restart / status / clear", LogSeverity.INFO)
             }
             "ls", "dir" -> {
@@ -52,7 +54,7 @@ class CommandProcessor(
                 if (arg.isBlank()) {
                     onLog("Usage: cat <module>", LogSeverity.WARNING)
                 } else {
-                    onLog("🔒 Module '$arg' is hidden and AES-256 encrypted.", LogSeverity.WARNING)
+                    onLog("🔒 Module '$arg' is strictly encrypted (never decrypted to disk or console).", LogSeverity.WARNING)
                 }
             }
             "accounts" -> {
@@ -86,8 +88,15 @@ class CommandProcessor(
                     onVerifyKey(arg)
                 }
             }
-            "start", "run" -> onStartRequested()
-            "python", "python3" -> onStartRequested()
+            "start", "run" -> onStartRequested(arg.takeIf { it.isNotBlank() })
+            "python", "python3" -> {
+                val target = arg.ifBlank { null }
+                if (target != null && target !in setOf("main.py", "br_engine.py", "guest_generator.py")) {
+                    onRunStandaloneScript(target)
+                } else {
+                    onStartRequested(target ?: "main.py")
+                }
+            }
             "stop" -> onStopRequested()
             "restart" -> onRestartRequested()
             "clear", "cls" -> onClearConsole()

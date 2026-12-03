@@ -56,15 +56,16 @@ object VaultCipher {
         }
     }
 
+    fun isEncryptedBlob(blob: ByteArray): Boolean {
+        val headerLen = MAGIC_HEADER.length
+        if (blob.size <= headerLen + IV_BYTES + 16) return false
+        val header = String(blob, 0, headerLen, StandardCharsets.US_ASCII)
+        return header == MAGIC_HEADER
+    }
+
     fun decryptBytes(blob: ByteArray): ByteArray {
         val headerLen = MAGIC_HEADER.length
-        if (blob.size <= headerLen + IV_BYTES + 16) {
-            return blob
-        }
-        val header = String(blob, 0, headerLen, StandardCharsets.US_ASCII)
-        if (header != MAGIC_HEADER) {
-            return blob
-        }
+        require(isEncryptedBlob(blob)) { "Unencrypted vault blob rejected" }
         val iv = blob.copyOfRange(headerLen, headerLen + IV_BYTES)
         val payload = blob.copyOfRange(headerLen + IV_BYTES, blob.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

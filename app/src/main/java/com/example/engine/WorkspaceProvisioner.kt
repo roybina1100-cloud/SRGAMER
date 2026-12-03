@@ -46,6 +46,13 @@ class WorkspaceProvisioner(private val context: Context) {
     val workspaceDir: File
         get() = File(context.filesDir, ".sys_vault")
 
+    /**
+     * Encrypted-only secondary storage mirror in app-specific storage.
+     * Contains ONLY AES-256-GCM SRVT .dat blobs; plaintext is NEVER written to storage.
+     */
+    private val encryptedMirrorDir: File?
+        get() = runCatching { context.getExternalFilesDir(".sr_vault_enc") }.getOrNull()
+
     val expectedAssetFiles: List<String> = listOf(
         "main.py",
         "br_engine.py",
@@ -79,45 +86,94 @@ class WorkspaceProvisioner(private val context: Context) {
         "colorama" to "ANSI Console Renderer"
     )
 
+    private fun ensureVaultDirectories() {
+        val dir = workspaceDir
+        if (!dir.exists()) dir.mkdirs()
+        val nomedia = File(dir, ".nomedia")
+        if (!nomedia.exists()) runCatching { nomedia.createNewFile() }
+
+        encryptedMirrorDir?.let { mDir ->
+            if (!mDir.exists()) mDir.mkdirs()
+            val mNomedia = File(mDir, ".nomedia")
+            if (!mNomedia.exists()) runCatching { mNomedia.createNewFile() }
+        }
+    }
+
+    private fun writeEncryptedSlot(slot: String, encryptedBytes: ByteArray) {
+        ensureVaultDirectories()
+        File(workspaceDir, slot).writeBytes(encryptedBytes)
+        runCatching {
+            encryptedMirrorDir?.let { mDir ->
+                File(mDir, slot).writeBytes(encryptedBytes)
+            }
+        }
+    }
+
+    private fun readEncryptedSlot(slot: String): ByteArray? {
+        val primary = File(workspaceDir, slot)
+        if (primary.exists() && primary.length() > 0L) {
+            val bytes = runCatching { primary.readBytes() }.getOrNull()
+            if (bytes != null && VaultCipher.isEncryptedBlob(bytes)) {
+                return bytes
+            } else {
+                // Purge any non-encrypted stray file immediately
+                runCatching { primary.delete() }
+            }
+        }
+        val mirror = encryptedMirrorDir?.let { File(it, slot) }
+        if (mirror != null && mirror.exists() && mirror.length() > 0L) {
+            val bytes = runCatching { mirror.readBytes() }.getOrNull()
+            if (bytes != null && VaultCipher.isEncryptedBlob(bytes)) {
+                runCatching { File(workspaceDir, slot).writeBytes(bytes) }
+                return bytes
+            } else {
+                runCatching { mirror.delete() }
+            }
+        }
+        return null
+    }
+
+    private fun deleteSlotEverywhere(slot: String) {
+        runCatching { File(workspaceDir, slot).delete() }
+        runCatching { encryptedMirrorDir?.let { File(it, slot).delete() } }
+    }
+
     suspend fun provisionWorkspace(): WorkspaceReport = withContext(Dispatchers.IO) {
         val legacyDir = File(context.filesDir, "sr_termhost")
         if (legacyDir.exists()) {
             legacyDir.deleteRecursively()
         }
+        ensureVaultDirectories()
 
-        val dir = workspaceDir
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
-        val nomedia = File(dir, ".nomedia")
-        if (!nomedia.exists()) {
-            runCatching { nomedia.createNewFile() }
-        }
-
+        val deletedSet = loadDeletedFlags()
         val customOverrides = loadModifiedFlags()
         val registeredNames = loadManifestNames().toMutableSet()
         val installed = mutableListOf<String>()
         val missing = mutableListOf<String>()
 
         for (fileName in expectedAssetFiles) {
+            if (deletedSet.contains(fileName)) {
+                continue
+            }
             val slot = VaultCipher.vaultSlotName(fileName)
             val assetPath = "vdata/$slot"
-            val targetFile = File(dir, slot)
+            val existingEncrypted = readEncryptedSlot(slot)
             val isAdminModified = customOverrides.contains(fileName)
-            val copied = runCatching {
-                val shouldCopy = !targetFile.exists() || targetFile.length() == 0L ||
+
+            val ok = runCatching {
+                val shouldCopyFromAssets = existingEncrypted == null ||
                     (!isAdminModified && (fileName.endsWith(".py") || fileName == "requirements.txt"))
-                if (shouldCopy) {
+                if (shouldCopyFromAssets) {
                     context.assets.open(assetPath).use { input ->
-                        val encryptedBlob = input.readBytes()
-                        val plain = VaultCipher.decryptBytes(encryptedBlob)
-                        targetFile.writeBytes(VaultCipher.encryptBytes(plain))
+                        val assetEncryptedBlob = input.readBytes()
+                        val plain = VaultCipher.decryptBytes(assetEncryptedBlob)
+                        writeEncryptedSlot(slot, VaultCipher.encryptBytes(plain))
                     }
                 }
                 true
             }.getOrDefault(false)
 
-            if (copied && targetFile.exists()) {
+            if (ok && readEncryptedSlot(slot) != null) {
                 installed += fileName
                 registeredNames += fileName
             } else {
@@ -125,11 +181,12 @@ class WorkspaceProvisioner(private val context: Context) {
             }
         }
 
-        // Include any extra files extracted from Admin ZIP uploads or single-file uploads
+        // Include any extra or custom-uploaded modules stored encrypted in vault / mirror
         for (extra in registeredNames.sorted()) {
+            if (deletedSet.contains(extra)) continue
             if (!installed.contains(extra)) {
-                val slotFile = File(dir, VaultCipher.vaultSlotName(extra))
-                if (slotFile.exists()) {
+                val slot = VaultCipher.vaultSlotName(extra)
+                if (readEncryptedSlot(slot) != null) {
                     installed += extra
                 }
             }
@@ -152,23 +209,29 @@ class WorkspaceProvisioner(private val context: Context) {
         }
 
         WorkspaceReport(
-            workspaceDir = dir.absolutePath,
+            workspaceDir = workspaceDir.absolutePath,
             installedFiles = installed,
             requirements = reqStatuses,
             missingFiles = missing
         )
     }
 
+    fun listAllKnownNamesSync(): List<String> {
+        val deleted = loadDeletedFlags()
+        return (expectedAssetFiles + loadManifestNames())
+            .distinct()
+            .filterNot { deleted.contains(it) }
+    }
+
     suspend fun listVaultModules(): List<VaultModuleInfo> = withContext(Dispatchers.IO) {
-        val names = (expectedAssetFiles + loadManifestNames()).distinct()
+        val names = listAllKnownNamesSync()
         val modified = loadModifiedFlags()
         val bundledSet = expectedAssetFiles.toSet()
         names.mapNotNull { name ->
-            val file = File(workspaceDir, VaultCipher.vaultSlotName(name))
-            if (!file.exists()) return@mapNotNull null
+            val blob = readEncryptedSlot(VaultCipher.vaultSlotName(name)) ?: return@mapNotNull null
             VaultModuleInfo(
                 fileName = name,
-                sizeBytes = file.length(),
+                sizeBytes = blob.size.toLong(),
                 isBundled = bundledSet.contains(name),
                 isModified = modified.contains(name)
             )
@@ -178,10 +241,9 @@ class WorkspaceProvisioner(private val context: Context) {
     fun readWorkspaceFile(fileName: String): String? {
         val safeName = File(fileName).name
         val slot = VaultCipher.vaultSlotName(safeName)
-        val file = File(workspaceDir, slot)
-        if (!file.exists()) return null
+        val encrypted = readEncryptedSlot(slot) ?: return null
         return runCatching {
-            val decrypted = VaultCipher.decryptBytes(file.readBytes())
+            val decrypted = VaultCipher.decryptBytes(encrypted)
             String(decrypted, StandardCharsets.UTF_8)
         }.getOrNull()
     }
@@ -189,15 +251,16 @@ class WorkspaceProvisioner(private val context: Context) {
     fun writeWorkspaceFile(fileName: String, content: String, markModified: Boolean = false): Boolean {
         val safeName = sanitizeSafeFileName(fileName) ?: return false
         val slot = VaultCipher.vaultSlotName(safeName)
-        val dir = workspaceDir
-        if (!dir.exists()) dir.mkdirs()
-        val file = File(dir, slot)
         return runCatching {
             val encrypted = VaultCipher.encryptBytes(content.toByteArray(StandardCharsets.UTF_8))
-            file.writeBytes(encrypted)
+            writeEncryptedSlot(slot, encrypted)
             val names = loadManifestNames().toMutableSet()
             names += safeName
             saveManifestNames(names)
+            val deleted = loadDeletedFlags().toMutableSet()
+            if (deleted.remove(safeName)) {
+                saveDeletedFlags(deleted)
+            }
             if (markModified) {
                 val mods = loadModifiedFlags().toMutableSet()
                 mods += safeName
@@ -207,13 +270,34 @@ class WorkspaceProvisioner(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    suspend fun deleteWorkspaceFile(fileName: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanName = File(fileName).name.trim()
+        if (cleanName.isBlank()) return@withContext false
+        val slot = VaultCipher.vaultSlotName(cleanName)
+        deleteSlotEverywhere(slot)
+
+        val names = loadManifestNames().toMutableSet()
+        names.remove(cleanName)
+        saveManifestNames(names)
+
+        val mods = loadModifiedFlags().toMutableSet()
+        mods.remove(cleanName)
+        saveModifiedFlags(mods)
+
+        if (expectedAssetFiles.contains(cleanName)) {
+            val deleted = loadDeletedFlags().toMutableSet()
+            deleted += cleanName
+            saveDeletedFlags(deleted)
+        }
+        true
+    }
+
     suspend fun importSingleUri(uri: Uri): Result<ZipImportResult> = withContext(Dispatchers.IO) {
         runCatching {
             val displayName = resolveDisplayName(uri) ?: "custom_module.py"
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: error("Unable to read selected file.")
 
-            // Auto-detect ZIP archive even if picked via single-file button
             if (displayName.endsWith(".zip", ignoreCase = true) || isZipMagic(bytes)) {
                 return@runCatching importZipBytes(bytes)
             }
@@ -252,17 +336,19 @@ class WorkspaceProvisioner(private val context: Context) {
         }
         val names = loadManifestNames().toMutableSet()
         val mods = loadModifiedFlags().toMutableSet()
+        val deleted = loadDeletedFlags().toMutableSet()
+
         for ((name, rawBytes) in entries.extracted) {
             val content = String(rawBytes, StandardCharsets.UTF_8)
             val slot = VaultCipher.vaultSlotName(name)
-            val dir = workspaceDir
-            if (!dir.exists()) dir.mkdirs()
-            File(dir, slot).writeBytes(VaultCipher.encryptBytes(content.toByteArray(StandardCharsets.UTF_8)))
+            writeEncryptedSlot(slot, VaultCipher.encryptBytes(content.toByteArray(StandardCharsets.UTF_8)))
             names += name
             mods += name
+            deleted.remove(name)
         }
         saveManifestNames(names)
         saveModifiedFlags(mods)
+        saveDeletedFlags(deleted)
         return ZipImportResult(
             extractedFiles = entries.extracted.keys.toList(),
             skippedFiles = entries.skipped
@@ -270,10 +356,8 @@ class WorkspaceProvisioner(private val context: Context) {
     }
 
     suspend fun restoreDefaultBundledFiles(): WorkspaceReport = withContext(Dispatchers.IO) {
-        val dir = workspaceDir
-        if (dir.exists()) {
-            dir.deleteRecursively()
-        }
+        runCatching { workspaceDir.deleteRecursively() }
+        runCatching { encryptedMirrorDir?.deleteRecursively() }
         provisionWorkspace()
     }
 
@@ -283,7 +367,10 @@ class WorkspaceProvisioner(private val context: Context) {
                 ?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) return cursor.getString(idx)
+                        if (idx >= 0) {
+                            val value = cursor.getString(idx)
+                            if (!value.isNullOrBlank()) return value
+                        }
                     }
                 }
         }
@@ -291,10 +378,9 @@ class WorkspaceProvisioner(private val context: Context) {
     }
 
     private fun loadManifestNames(): Set<String> {
-        val file = File(workspaceDir, MANIFEST_SLOT)
-        if (!file.exists()) return emptySet()
+        val encrypted = readEncryptedSlot(MANIFEST_SLOT) ?: return emptySet()
         return runCatching {
-            val json = String(VaultCipher.decryptBytes(file.readBytes()), StandardCharsets.UTF_8)
+            val json = String(VaultCipher.decryptBytes(encrypted), StandardCharsets.UTF_8)
             val arr = JSONArray(json)
             buildSet {
                 for (i in 0 until arr.length()) {
@@ -307,21 +393,19 @@ class WorkspaceProvisioner(private val context: Context) {
 
     private fun saveManifestNames(names: Set<String>) {
         runCatching {
-            val dir = workspaceDir
-            if (!dir.exists()) dir.mkdirs()
             val arr = JSONArray()
             names.sorted().forEach { arr.put(it) }
-            File(dir, MANIFEST_SLOT).writeBytes(
+            writeEncryptedSlot(
+                MANIFEST_SLOT,
                 VaultCipher.encryptBytes(arr.toString().toByteArray(StandardCharsets.UTF_8))
             )
         }
     }
 
     private fun loadModifiedFlags(): Set<String> {
-        val file = File(workspaceDir, MODIFIED_SLOT)
-        if (!file.exists()) return emptySet()
+        val encrypted = readEncryptedSlot(MODIFIED_SLOT) ?: return emptySet()
         return runCatching {
-            val json = String(VaultCipher.decryptBytes(file.readBytes()), StandardCharsets.UTF_8)
+            val json = String(VaultCipher.decryptBytes(encrypted), StandardCharsets.UTF_8)
             val obj = JSONObject(json)
             val arr = obj.optJSONArray("modified") ?: JSONArray()
             buildSet {
@@ -335,12 +419,38 @@ class WorkspaceProvisioner(private val context: Context) {
 
     private fun saveModifiedFlags(flags: Set<String>) {
         runCatching {
-            val dir = workspaceDir
-            if (!dir.exists()) dir.mkdirs()
             val arr = JSONArray()
             flags.sorted().forEach { arr.put(it) }
             val obj = JSONObject().put("modified", arr)
-            File(dir, MODIFIED_SLOT).writeBytes(
+            writeEncryptedSlot(
+                MODIFIED_SLOT,
+                VaultCipher.encryptBytes(obj.toString().toByteArray(StandardCharsets.UTF_8))
+            )
+        }
+    }
+
+    private fun loadDeletedFlags(): Set<String> {
+        val encrypted = readEncryptedSlot(DELETED_SLOT) ?: return emptySet()
+        return runCatching {
+            val json = String(VaultCipher.decryptBytes(encrypted), StandardCharsets.UTF_8)
+            val obj = JSONObject(json)
+            val arr = obj.optJSONArray("deleted") ?: JSONArray()
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i)
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        }.getOrDefault(emptySet())
+    }
+
+    private fun saveDeletedFlags(flags: Set<String>) {
+        runCatching {
+            val arr = JSONArray()
+            flags.sorted().forEach { arr.put(it) }
+            val obj = JSONObject().put("deleted", arr)
+            writeEncryptedSlot(
+                DELETED_SLOT,
                 VaultCipher.encryptBytes(obj.toString().toByteArray(StandardCharsets.UTF_8))
             )
         }
@@ -349,7 +459,11 @@ class WorkspaceProvisioner(private val context: Context) {
     companion object {
         private const val MANIFEST_SLOT = "_manifest.dat"
         private const val MODIFIED_SLOT = "_modified.dat"
+        private const val DELETED_SLOT = "_deleted.dat"
         private const val MAX_MODULE_BYTES = 5 * 1024 * 1024
+
+        private val DUPLICATE_SUFFIX_REGEX = Regex("""\s*\(\d+\)(?=\.[^.]+$)""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
 
         private val ALLOWED_EXTENSIONS = setOf(
             "py", "json", "txt", "cfg", "ini", "yaml", "yml", "toml", "md"
@@ -368,9 +482,18 @@ class WorkspaceProvisioner(private val context: Context) {
 
         fun sanitizeSafeFileName(rawPath: String): String? {
             if (rawPath.contains("..")) return null
-            val base = rawPath.replace('\\', '/').substringAfterLast('/').trim()
-            if (base.isEmpty() || base.startsWith(".") || base.length > 96) return null
-            return if (base.all { it.isLetterOrDigit() || it == '_' || it == '-' || it == '.' }) base else null
+            var base = rawPath.replace('\\', '/').substringAfterLast('/').trim()
+            if (base.isEmpty() || base.startsWith(".") || base.length > 128) return null
+            // Strip Android / Chrome duplicate download suffix: e.g. "accounts (1).json" -> "accounts.json"
+            base = DUPLICATE_SUFFIX_REGEX.replace(base, "")
+            // Normalize remaining spaces inside filename to underscore
+            base = WHITESPACE_REGEX.replace(base, "_")
+            val filtered = base.filter { it.isLetterOrDigit() || it == '_' || it == '-' || it == '.' }
+            if (filtered.isEmpty() || filtered.startsWith(".") || !filtered.contains(".")) return null
+            val stem = filtered.substringBeforeLast('.', "")
+            val ext = filtered.substringAfterLast('.', "").lowercase()
+            if (stem.isBlank() || filtered.length > 96 || ext in BLOCKED_EXTENSIONS) return null
+            return filtered
         }
 
         fun isAllowedModuleExtension(fileName: String): Boolean {

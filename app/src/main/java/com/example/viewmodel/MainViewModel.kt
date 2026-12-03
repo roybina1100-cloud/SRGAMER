@@ -16,7 +16,6 @@ import com.example.engine.BotAccount
 import com.example.engine.ClanGlorySummary
 import com.example.engine.CommandProcessor
 import com.example.engine.ConsoleLogLine
-import com.example.engine.GarenaAccountEngine
 import com.example.engine.GlorySnapshot
 import com.example.engine.LogSeverity
 import com.example.engine.ProxyManager
@@ -24,7 +23,7 @@ import com.example.engine.VaultModuleInfo
 import com.example.engine.WorkspaceDataRepository
 import com.example.engine.WorkspaceProvisioner
 import com.example.engine.WorkspaceReport
-import kotlinx.coroutines.Job
+import com.example.service.EngineRuntimeController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,10 +31,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
 
 enum class HostRuntimeStatus {
     READY,
@@ -96,17 +91,14 @@ class MainViewModel(
     private val firestoreRepo: FirestoreRepository
 ) : ViewModel() {
 
+    private val appContext = application.applicationContext
     private val database = SrDatabase.getInstance(application)
     private val prefs = AppPreferences(application)
     private val licenseManager = LicenseManager(application, database.licenseDao(), prefs, firestoreRepo)
     private val provisioner = WorkspaceProvisioner(application)
     private val dataRepo = WorkspaceDataRepository(provisioner)
     private val proxyManager = ProxyManager()
-    private val garenaEngine = GarenaAccountEngine(application, dataRepo, proxyManager)
     private val commandProcessor = CommandProcessor(provisioner, dataRepo)
-
-    private val logSeq = AtomicLong(1L)
-    private var botJob: Job? = null
 
     // Wizard selections
     private var wizardCount: Int = 8
@@ -114,23 +106,57 @@ class MainViewModel(
     private var wizardRegion: String = "IND"
     private var wizardGuildId: String = "3057112074"
     private var wizardProxyMode: String = "AUTO"
+    private var wizardTargetScript: String? = null
 
     private val _uiState = MutableStateFlow(
         MainUiState(
-            consoleLogs = listOf(
-                ConsoleLogLine(
-                    id = logSeq.getAndIncrement(),
-                    text = "$ ready - tap START",
-                    severity = LogSeverity.INFO
-                )
-            )
+            consoleLogs = EngineRuntimeController.logs.value
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     init {
+        observeEngineRuntime()
         bootstrapWorkspaceAndState()
         startClockAndLicenseWatcher()
+    }
+
+    private fun observeEngineRuntime() {
+        viewModelScope.launch {
+            EngineRuntimeController.logs.collect { logs ->
+                _uiState.update { it.copy(consoleLogs = logs) }
+            }
+        }
+        viewModelScope.launch {
+            EngineRuntimeController.snapshot.collect { snap ->
+                _uiState.update { state ->
+                    val shouldSyncLabel = snap.isRunning ||
+                        (state.wizardStage == TermuxWizardStage.NONE &&
+                            !state.sandboxConfig.maintenanceEnabled &&
+                            state.sandboxLabel != "Locked")
+                    state.copy(
+                        hostStatus = snap.hostStatus,
+                        sandboxLabel = if (shouldSyncLabel) snap.sandboxLabel else state.sandboxLabel,
+                        activeProxyLabel = snap.activeProxyLabel,
+                        activeSquads = snap.activeSquads
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            EngineRuntimeController.dataUpdatedEvents.collect {
+                val accounts = dataRepo.loadAccounts()
+                val glory = dataRepo.loadGlorySnapshot()
+                val clans = dataRepo.loadClanHistory()
+                _uiState.update {
+                    it.copy(
+                        loadedAccounts = accounts,
+                        glorySnapshot = glory,
+                        clanHistory = clans
+                    )
+                }
+            }
+        }
     }
 
     private fun bootstrapWorkspaceAndState() {
@@ -162,7 +188,7 @@ class MainViewModel(
             // Pre-warm automatic proxy route so it stays connected automatically
             val cfg = prefs.sandboxConfigFlow.first()
             val prewarmedProxy = proxyManager.resolveWorkingProxy(cfg.proxyMode, cfg.customProxy)
-            _uiState.update { it.copy(activeProxyLabel = prewarmedProxy.displayEndpoint) }
+            EngineRuntimeController.updateProxyLabel(prewarmedProxy.displayEndpoint)
 
             if (report.missingFiles.isNotEmpty()) {
                 appendLog(
@@ -231,9 +257,16 @@ class MainViewModel(
     }
 
     private suspend fun handleLicenseInvalidated(reason: String) {
-        val wasRunning = botJob?.isActive == true
-        botJob?.cancel()
-        botJob = null
+        val wasRunning = EngineRuntimeController.isRunning()
+        if (wasRunning) {
+            EngineRuntimeController.stopAutomation(
+                context = appContext,
+                status = HostRuntimeStatus.STOPPED,
+                label = "Locked",
+                logMessage = "🔒 $reason",
+                logSeverity = LogSeverity.ERROR
+            )
+        }
         prefs.setActiveLicenseKey(null)
         _uiState.update {
             it.copy(
@@ -244,17 +277,10 @@ class MainViewModel(
                 sandboxLabel = if (wasRunning) "Locked" else "Ready"
             )
         }
-        if (wasRunning) {
-            appendLog("🔒 $reason", LogSeverity.ERROR)
-        }
     }
 
     fun appendLog(text: String, severity: LogSeverity = LogSeverity.INFO) {
-        _uiState.update { state ->
-            val updated = (state.consoleLogs + ConsoleLogLine(logSeq.getAndIncrement(), text, severity))
-                .takeLast(380)
-            state.copy(consoleLogs = updated)
-        }
+        EngineRuntimeController.appendLog(text, severity)
     }
 
     fun onCommandInputChange(value: String) {
@@ -281,7 +307,8 @@ class MainViewModel(
                 config = _uiState.value.sandboxConfig,
                 isUnlocked = _uiState.value.isLicenseActive,
                 onLog = { line, sev -> appendLog(line, sev) },
-                onStartRequested = { onStartClicked() },
+                onStartRequested = { target -> onStartClickedInternal(target) },
+                onRunStandaloneScript = { fileName -> runCliModule(fileName) },
                 onStopRequested = { onStopClicked() },
                 onRestartRequested = { onRestartClicked() },
                 onClearConsole = { clearConsole() },
@@ -291,15 +318,24 @@ class MainViewModel(
     }
 
     fun onStartClicked() {
+        onStartClickedInternal(null)
+    }
+
+    private fun onStartClickedInternal(targetScript: String?) {
         val state = _uiState.value
         if (state.sandboxConfig.maintenanceEnabled) {
-            botJob?.cancel()
-            botJob = null
+            EngineRuntimeController.stopAutomation(
+                context = appContext,
+                status = HostRuntimeStatus.STOPPED,
+                label = "Maintenance",
+                logMessage = "🛠️ Maintenance Mode active — check Telegram channel for updates.",
+                logSeverity = LogSeverity.WARNING
+            )
             _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
-            appendLog("🛠️ Maintenance Mode active — check Telegram channel for updates.", LogSeverity.WARNING)
             return
         }
         if (!state.isLicenseActive) {
+            wizardTargetScript = targetScript
             _uiState.update {
                 it.copy(
                     showLicenseDialog = true,
@@ -310,39 +346,40 @@ class MainViewModel(
             appendLog("🔒 License verification required before START.", LogSeverity.WARNING)
             return
         }
-        if (botJob?.isActive == true) {
+        if (EngineRuntimeController.isRunning()) {
             appendLog("⚡ Engine already running (${state.activeSquads.size} active squads).", LogSeverity.ACCENT)
             return
         }
+        wizardTargetScript = targetScript
         beginInteractiveTermuxWizard()
     }
 
     fun onStopClicked() {
-        val wasRunning = botJob?.isActive == true
-        botJob?.cancel()
-        botJob = null
+        wizardTargetScript = null
         _uiState.update {
             it.copy(
-                hostStatus = HostRuntimeStatus.STOPPED,
-                sandboxLabel = "Stopped",
                 wizardStage = TermuxWizardStage.NONE,
                 wizardOptions = emptyList()
             )
         }
-        if (wasRunning) {
-            appendLog("■ Session stopped by operator.", LogSeverity.ERROR)
-        } else {
-            appendLog("■ Engine idle — state set to Stopped.", LogSeverity.WARNING)
-        }
+        EngineRuntimeController.stopAutomation(
+            context = appContext,
+            status = HostRuntimeStatus.STOPPED,
+            label = "Stopped"
+        )
     }
 
     fun onRestartClicked() {
         val state = _uiState.value
         if (state.sandboxConfig.maintenanceEnabled) {
-            botJob?.cancel()
-            botJob = null
+            EngineRuntimeController.stopAutomation(
+                context = appContext,
+                status = HostRuntimeStatus.STOPPED,
+                label = "Maintenance",
+                logMessage = "🛠️ Maintenance Mode active — check Telegram channel for updates.",
+                logSeverity = LogSeverity.WARNING
+            )
             _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
-            appendLog("🛠️ Maintenance Mode active — check Telegram channel for updates.", LogSeverity.WARNING)
             return
         }
         if (!state.isLicenseActive) {
@@ -356,9 +393,13 @@ class MainViewModel(
             appendLog("🔒 License verification required before RESTART.", LogSeverity.WARNING)
             return
         }
-        botJob?.cancel()
-        botJob = null
-        appendLog("↻ Restarting SR TermHost sandbox...", LogSeverity.ACCENT)
+        EngineRuntimeController.stopAutomation(
+            context = appContext,
+            status = HostRuntimeStatus.READY,
+            label = "Setup",
+            logMessage = "↻ Restarting SR TermHost background engine...",
+            logSeverity = LogSeverity.ACCENT
+        )
         beginInteractiveTermuxWizard()
     }
 
@@ -556,20 +597,36 @@ class MainViewModel(
             existingOnly = wizardExistingOnly,
             proxyMode = wizardProxyMode,
             customProxy = resolvedCustom,
-            autoFallback = cfg.autoFallback
+            autoFallback = cfg.autoFallback,
+            targetScriptName = wizardTargetScript
         )
+        wizardTargetScript = null
     }
 
     private fun clearConsole() {
+        EngineRuntimeController.clearLogs()
         _uiState.update {
             it.copy(
                 wizardStage = TermuxWizardStage.NONE,
-                wizardOptions = emptyList(),
-                consoleLogs = listOf(
-                    ConsoleLogLine(logSeq.getAndIncrement(), "$ ready - tap START", LogSeverity.INFO)
-                )
+                wizardOptions = emptyList()
             )
         }
+    }
+
+    private fun runCliModule(fileName: String) {
+        val state = _uiState.value
+        if (!state.isLicenseActive) {
+            _uiState.update {
+                it.copy(
+                    showLicenseDialog = true,
+                    licenseError = null,
+                    pendingStartAfterUnlock = false
+                )
+            }
+            appendLog("🔒 License verification required before running $fileName.", LogSeverity.WARNING)
+            return
+        }
+        EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, state.sandboxConfig)
     }
 
     private fun launchBotExecution(
@@ -579,69 +636,20 @@ class MainViewModel(
         existingOnly: Boolean,
         proxyMode: String,
         customProxy: String,
-        autoFallback: Boolean
+        autoFallback: Boolean,
+        targetScriptName: String? = null
     ) {
-        botJob?.cancel()
-        botJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    hostStatus = HostRuntimeStatus.RUNNING,
-                    sandboxLabel = "Active"
-                )
-            }
-            val report = provisioner.provisionWorkspace()
-            val modules = provisioner.listVaultModules()
-            val modifiedCount = modules.count { it.isModified }
-            _uiState.update { it.copy(workspaceReport = report, vaultModules = modules) }
-            appendLog(
-                "📦 [AUTO-SETUP] Loaded ${report.installedFiles.size} vault modules & ${report.requirements.size} dependencies",
-                LogSeverity.SUCCESS
-            )
-            if (modifiedCount > 0) {
-                appendLog("📂 Applying $modifiedCount Admin-updated module(s) from vault", LogSeverity.ACCENT)
-            }
-
-            try {
-                garenaEngine.runAutomationSession(
-                    region = region,
-                    requestedCount = botCount,
-                    guildId = guildId,
-                    useExistingOnly = existingOnly,
-                    proxyMode = proxyMode,
-                    customProxy = customProxy,
-                    autoFallback = autoFallback,
-                    onLog = { line, sev -> appendLog(line, sev) },
-                    onProxyStatus = { proxyLabel ->
-                        _uiState.update { it.copy(activeProxyLabel = proxyLabel) }
-                    },
-                    onSquadsUpdated = { squads ->
-                        _uiState.update { it.copy(activeSquads = squads) }
-                    },
-                    onGloryEarned = { delta ->
-                        viewModelScope.launch {
-                            val ts = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
-                            val updatedGlory = dataRepo.incrementGlory(delta, ts)
-                            val refreshedAccounts = dataRepo.loadAccounts()
-                            _uiState.update {
-                                it.copy(
-                                    glorySnapshot = updatedGlory,
-                                    loadedAccounts = refreshedAccounts
-                                )
-                            }
-                        }
-                    }
-                )
-            } finally {
-                if (_uiState.value.hostStatus == HostRuntimeStatus.RUNNING && botJob?.isCancelled != true) {
-                    _uiState.update {
-                        it.copy(
-                            hostStatus = HostRuntimeStatus.STOPPED,
-                            sandboxLabel = "Idle"
-                        )
-                    }
-                }
-            }
-        }
+        EngineRuntimeController.startAutomation(
+            context = appContext,
+            region = region,
+            botCount = botCount,
+            guildId = guildId,
+            existingOnly = existingOnly,
+            proxyMode = proxyMode,
+            customProxy = customProxy,
+            autoFallback = autoFallback,
+            targetScriptName = targetScriptName
+        )
     }
 
     fun openLicenseDialog() {
@@ -695,20 +703,22 @@ class MainViewModel(
 
     fun lockActiveSession() {
         viewModelScope.launch {
-            botJob?.cancel()
-            botJob = null
+            EngineRuntimeController.stopAutomation(
+                context = appContext,
+                status = HostRuntimeStatus.READY,
+                label = "Ready",
+                logMessage = "🔒 Session locked. Key preserved until Admin deletes or resets it.",
+                logSeverity = LogSeverity.WARNING
+            )
             licenseManager.deactivateSession()
             _uiState.update {
                 it.copy(
                     activeLicense = null,
-                    hostStatus = HostRuntimeStatus.READY,
-                    sandboxLabel = "Ready",
                     wizardStage = TermuxWizardStage.NONE,
                     wizardOptions = emptyList(),
                     showLicenseDialog = false
                 )
             }
-            appendLog("🔒 Session locked. Key preserved until Admin deletes or resets it.", LogSeverity.WARNING)
         }
     }
 
@@ -846,6 +856,34 @@ class MainViewModel(
         }
     }
 
+    fun deleteAdminModule(fileName: String) {
+        viewModelScope.launch {
+            val ok = provisioner.deleteWorkspaceFile(fileName)
+            if (ok) {
+                refreshVaultAfterAdminChange("Deleted $fileName from encrypted vault & mirror")
+            } else {
+                _uiState.update { it.copy(adminFileStatusMessage = "Could not delete $fileName") }
+            }
+        }
+    }
+
+    fun runAdminModule(fileName: String) {
+        if (fileName in setOf("main.py", "br_engine.py", "guest_generator.py")) {
+            _uiState.update {
+                it.copy(
+                    showAdminPanelDialog = false,
+                    adminFileStatusMessage = "Starting $fileName..."
+                )
+            }
+            onStartClickedInternal(fileName)
+        } else {
+            EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, _uiState.value.sandboxConfig)
+            _uiState.update {
+                it.copy(adminFileStatusMessage = "Executed $fileName in RAM — check Live Console")
+            }
+        }
+    }
+
     fun restoreDefaultVaultFiles() {
         viewModelScope.launch {
             val report = provisioner.restoreDefaultBundledFiles()
@@ -897,8 +935,16 @@ class MainViewModel(
             prefs.saveSandboxConfig(updated)
             firestoreRepo.saveUserConfig(updated)
             if (enabled) {
-                botJob?.cancel()
-                botJob = null
+                EngineRuntimeController.stopAutomation(
+                    context = appContext,
+                    status = HostRuntimeStatus.STOPPED,
+                    label = "Maintenance",
+                    logMessage = "🛠️ Maintenance Mode enabled by Admin.",
+                    logSeverity = LogSeverity.WARNING
+                )
+            } else {
+                EngineRuntimeController.setIdleLabel(HostRuntimeStatus.READY, "Ready")
+                appendLog("✅ Maintenance Mode disabled by Admin.", LogSeverity.SUCCESS)
             }
             _uiState.update {
                 it.copy(
@@ -906,10 +952,6 @@ class MainViewModel(
                     adminFileStatusMessage = if (enabled) "Maintenance Mode ON" else "Maintenance Mode OFF"
                 )
             }
-            appendLog(
-                if (enabled) "🛠️ Maintenance Mode enabled by Admin." else "✅ Maintenance Mode disabled by Admin.",
-                if (enabled) LogSeverity.WARNING else LogSeverity.SUCCESS
-            )
         }
     }
 

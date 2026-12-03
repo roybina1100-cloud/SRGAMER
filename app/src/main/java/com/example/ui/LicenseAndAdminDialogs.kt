@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.UploadFile
@@ -69,6 +70,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -359,6 +361,8 @@ fun AdminPanelDialog(
     onUploadFile: (Uri) -> Unit,
     onReadModuleCode: (String) -> String,
     onSaveModuleCode: (String, String) -> Unit,
+    onDeleteModule: (String) -> Unit,
+    onRunModule: (String) -> Unit,
     onRestoreDefaultFiles: () -> Unit,
     onSaveMaintenanceSettings: (enabled: Boolean, telegramUrl: String, message: String) -> Unit,
     onDismiss: () -> Unit
@@ -436,27 +440,34 @@ fun AdminPanelDialog(
                     }
                 }
 
-                // Admin Section Tabs: License Keys | Vault Files & ZIP | Maintenance
+                // Admin Section Tabs: Keys | Files | Maintenance (always visible without horizontal scroll)
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SelectorChip(
                         label = stringResource(R.string.admin_tab_keys),
                         selected = adminTab == 0,
-                        onClick = { adminTab = 0 }
+                        onClick = { adminTab = 0 },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("admin_tab_keys")
                     )
                     SelectorChip(
                         label = stringResource(R.string.admin_tab_files),
                         selected = adminTab == 1,
-                        onClick = { adminTab = 1 }
+                        onClick = { adminTab = 1 },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("admin_tab_files")
                     )
                     SelectorChip(
                         label = stringResource(R.string.admin_tab_maintenance),
                         selected = adminTab == 2,
-                        onClick = { adminTab = 2 }
+                        onClick = { adminTab = 2 },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("admin_tab_maintenance")
                     )
                 }
 
@@ -477,19 +488,28 @@ fun AdminPanelDialog(
                         vaultModules = vaultModules,
                         statusMessage = adminFileStatusMessage,
                         onUploadZipClick = {
-                            zipPicker.launch(
-                                arrayOf(
-                                    "application/zip",
-                                    "application/x-zip-compressed",
-                                    "application/octet-stream",
-                                    "*/*"
-                                )
-                            )
+                            zipPicker.launch(arrayOf("*/*"))
                         },
                         onUploadFileClick = {
                             filePicker.launch(arrayOf("*/*"))
                         },
+                        onRunModule = { fileName ->
+                            onRunModule(fileName)
+                            Toast.makeText(
+                                context,
+                                "Running $fileName",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
                         onEditModule = { fileName -> editingModuleName = fileName },
+                        onDeleteModule = { fileName ->
+                            onDeleteModule(fileName)
+                            Toast.makeText(
+                                context,
+                                "Deleted $fileName",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
                         onRestoreDefaults = onRestoreDefaultFiles
                     )
                 } else {
@@ -701,7 +721,9 @@ private fun AdminVaultFilesTab(
     statusMessage: String?,
     onUploadZipClick: () -> Unit,
     onUploadFileClick: () -> Unit,
+    onRunModule: (String) -> Unit,
     onEditModule: (String) -> Unit,
+    onDeleteModule: (String) -> Unit,
     onRestoreDefaults: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -773,7 +795,7 @@ private fun AdminVaultFilesTab(
                             .fillMaxWidth()
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
                             Icons.Filled.Code,
@@ -785,13 +807,34 @@ private fun AdminVaultFilesTab(
                             Text(
                                 text = mod.fileName,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = TextPrimary
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = "${mod.sizeBytes} B • ${if (mod.isModified) "CUSTOM / ZIP" else "ENCRYPTED"}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (mod.isModified) NeonAmber else TextSecondary
+                                color = if (mod.isModified) NeonAmber else TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                        }
+                        if (mod.fileName.endsWith(".py", ignoreCase = true) ||
+                            mod.fileName.endsWith(".json", ignoreCase = true)
+                        ) {
+                            IconButton(
+                                onClick = { onRunModule(mod.fileName) },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("admin_run_module_${mod.fileName}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = stringResource(R.string.cd_run_module),
+                                    tint = NeonGreen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                         Surface(
                             modifier = Modifier
@@ -806,7 +849,20 @@ private fun AdminVaultFilesTab(
                                 text = "Edit",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { onDeleteModule(mod.fileName) },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("admin_delete_module_${mod.fileName}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Delete,
+                                contentDescription = stringResource(R.string.cd_delete_module),
+                                tint = NeonRed,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -1257,10 +1313,11 @@ private fun AdminKeyCard(
 fun SelectorChip(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .height(36.dp)
             .clip(RoundedCornerShape(50))
             .clickable(onClick = onClick),
@@ -1269,14 +1326,16 @@ fun SelectorChip(
         border = BorderStroke(1.dp, if (selected) NeonCyan else BorderSubtle)
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp),
+            modifier = Modifier.padding(horizontal = 10.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (selected) NeonCyan else TextSecondary
+                color = if (selected) NeonCyan else TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

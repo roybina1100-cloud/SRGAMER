@@ -1,11 +1,17 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -49,12 +55,33 @@ class MainActivity : ComponentActivity() {
                     }
                 )
                 val uiState by vm.uiState.collectAsStateWithLifecycle()
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { /* Foreground service continues even if notification is dismissed */ }
+
+                fun ensureNotificationPermission() {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                }
 
                 SrTermHostScreen(
                     uiState = uiState,
-                    onStartClick = vm::onStartClicked,
+                    onStartClick = {
+                        ensureNotificationPermission()
+                        vm.onStartClicked()
+                    },
                     onStopClick = vm::onStopClicked,
-                    onRestartClick = vm::onRestartClicked,
+                    onRestartClick = {
+                        ensureNotificationPermission()
+                        vm.onRestartClicked()
+                    },
                     onCommandInputChange = vm::onCommandInputChange,
                     onSendCommand = vm::submitCommand,
                     onWizardOptionSelected = vm::onWizardOptionSelected,
@@ -108,6 +135,8 @@ class MainActivity : ComponentActivity() {
                         onUploadFile = vm::importAdminSingleFile,
                         onReadModuleCode = vm::readAdminModuleCode,
                         onSaveModuleCode = vm::saveAdminModuleCode,
+                        onDeleteModule = vm::deleteAdminModule,
+                        onRunModule = vm::runAdminModule,
                         onRestoreDefaultFiles = vm::restoreDefaultVaultFiles,
                         onSaveMaintenanceSettings = vm::saveMaintenanceSettings,
                         onDismiss = vm::dismissAdminPanel

@@ -6,7 +6,19 @@ import java.nio.charset.StandardCharsets
 data class MajorLoginParsed(
     val accountId: Long?,
     val jwt: String,
-    val url: String?
+    val url: String?,
+    val serverTime: Long? = null,
+    val aesKeyBytes: ByteArray? = null,
+    val aesIvBytes: ByteArray? = null
+)
+
+data class GetLoginDataParsed(
+    val accountId: Long?,
+    val nickname: String?,
+    val level: Int?,
+    val exp: Int?,
+    val functionalAddr: String?,
+    val informationalAddr: String?
 )
 
 object ProtoWireCodec {
@@ -29,36 +41,53 @@ object ProtoWireCodec {
     @Suppress("UNCHECKED_CAST")
     fun encodeFields(fields: Map<Int, Any>): ByteArray {
         val out = ByteArrayOutputStream()
-        for ((fieldNum, value) in fields) {
-            when (value) {
-                is Int -> if (value >= 0) {
-                    out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 0L))
-                    out.write(encodeVarint(value.toLong()))
-                }
-                is Long -> if (value >= 0L) {
-                    out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 0L))
-                    out.write(encodeVarint(value))
-                }
-                is String -> {
-                    val bytes = value.toByteArray(StandardCharsets.UTF_8)
-                    out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 2L))
-                    out.write(encodeVarint(bytes.size.toLong()))
-                    out.write(bytes)
-                }
-                is ByteArray -> {
-                    out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 2L))
-                    out.write(encodeVarint(value.size.toLong()))
-                    out.write(value)
-                }
-                is Map<*, *> -> {
-                    val nested = encodeFields(value as Map<Int, Any>)
-                    out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 2L))
-                    out.write(encodeVarint(nested.size.toLong()))
-                    out.write(nested)
+        for (fieldNum in fields.keys.sorted()) {
+            val value = fields[fieldNum] ?: continue
+            writeSingleField(out, fieldNum, value)
+        }
+        return out.toByteArray()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun writeSingleField(out: ByteArrayOutputStream, fieldNum: Int, value: Any) {
+        when (value) {
+            is Boolean -> {
+                out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 0L))
+                out.write(encodeVarint(if (value) 1L else 0L))
+            }
+            is Int -> if (value >= 0) {
+                out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 0L))
+                out.write(encodeVarint(value.toLong()))
+            }
+            is Long -> if (value >= 0L) {
+                out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 0L))
+                out.write(encodeVarint(value))
+            }
+            is String -> {
+                val bytes = value.toByteArray(StandardCharsets.UTF_8)
+                out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 2L))
+                out.write(encodeVarint(bytes.size.toLong()))
+                out.write(bytes)
+            }
+            is ByteArray -> {
+                out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 2L))
+                out.write(encodeVarint(value.size.toLong()))
+                out.write(value)
+            }
+            is Map<*, *> -> {
+                val nested = encodeFields(value as Map<Int, Any>)
+                out.write(encodeVarint(((fieldNum.toLong()) shl 3) or 2L))
+                out.write(encodeVarint(nested.size.toLong()))
+                out.write(nested)
+            }
+            is List<*> -> {
+                for (item in value) {
+                    if (item != null) {
+                        writeSingleField(out, fieldNum, item)
+                    }
                 }
             }
         }
-        return out.toByteArray()
     }
 
     private fun decodeVarint(data: ByteArray, startOffset: Int): Pair<Long?, Int> {
@@ -109,28 +138,73 @@ object ProtoWireCodec {
 
     fun extractMajorLogin(responseBytes: ByteArray): MajorLoginParsed? {
         if (responseBytes.size <= 32) return null
-        val candidates = if (responseBytes.size > 64 && responseBytes[0] != 0x0a.toByte()) {
-            listOf(responseBytes.copyOfRange(64, responseBytes.size), responseBytes)
-        } else {
-            listOf(responseBytes, responseBytes.copyOfRange(64.coerceAtMost(responseBytes.size), responseBytes.size))
-        }
-        for (cand in candidates) {
-            if (cand.isEmpty()) continue
+        val offsets = listOf(0, 64, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4)
+        var bestFields: Map<Int, Any>? = null
+        var bestScore = -1
+
+        for (off in offsets) {
+            if (off >= responseBytes.size) continue
+            val cand = responseBytes.copyOfRange(off, responseBytes.size)
             val fields = decodeRawFields(cand)
-            val jwtBytes = fields[8] as? ByteArray
-            if (jwtBytes != null && jwtBytes.size > 50) {
-                val urlBytes = fields[10] as? ByteArray
+            if (fields.isEmpty()) continue
+            val hasJwt = (fields[8] as? ByteArray)?.size?.let { it > 40 } == true
+            val hasUrl = (fields[10] as? ByteArray)?.isNotEmpty() == true
+            val score = fields.size + (if (hasJwt) 100 else 0) + (if (hasUrl) 50 else 0)
+            if (score > bestScore) {
+                bestScore = score
+                bestFields = fields
+            }
+            if (hasJwt && hasUrl) break
+        }
+
+        if (bestFields != null) {
+            val jwtBytes = bestFields[8] as? ByteArray
+            if (jwtBytes != null && jwtBytes.size > 40) {
+                val urlBytes = bestFields[10] as? ByteArray
+                val rawKey = (bestFields[22] as? ByteArray)?.takeIf { it.size == 16 }
+                    ?: (bestFields[24] as? ByteArray)?.takeIf { it.size == 16 }
+                    ?: (bestFields[6] as? ByteArray)?.takeIf { it.size == 16 }
+                val rawIv = (bestFields[23] as? ByteArray)?.takeIf { it.size == 16 }
+                    ?: (bestFields[25] as? ByteArray)?.takeIf { it.size == 16 }
+                    ?: (bestFields[7] as? ByteArray)?.takeIf { it.size == 16 }
                 return MajorLoginParsed(
-                    accountId = fields[1] as? Long,
+                    accountId = bestFields[1] as? Long,
                     jwt = jwtBytes.toString(StandardCharsets.UTF_8),
-                    url = urlBytes?.toString(StandardCharsets.UTF_8)
+                    url = urlBytes?.toString(StandardCharsets.UTF_8),
+                    serverTime = bestFields[21] as? Long,
+                    aesKeyBytes = rawKey,
+                    aesIvBytes = rawIv
                 )
             }
         }
+
         val rawAscii = responseBytes.toString(StandardCharsets.ISO_8859_1)
         val match = Regex("eyJ[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]+").find(rawAscii)
         return match?.let {
             MajorLoginParsed(accountId = null, jwt = it.value, url = null)
         }
+    }
+
+    fun extractGetLoginData(responseBytes: ByteArray): GetLoginDataParsed? {
+        if (responseBytes.size < 20) return null
+        val offsets = listOf(0, 64, 48, 32, 16, 8, 4)
+        for (off in offsets) {
+            if (off >= responseBytes.size) continue
+            val fields = decodeRawFields(responseBytes.copyOfRange(off, responseBytes.size))
+            if (fields.size >= 3 && (fields.containsKey(6) || fields.containsKey(7) || fields.containsKey(14))) {
+                val nick = (fields[4] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.isNotBlank() }
+                val funcAddr = (fields[14] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.contains(":") }
+                val infoAddr = (fields[32] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.contains(":") }
+                return GetLoginDataParsed(
+                    accountId = fields[1] as? Long,
+                    nickname = nick,
+                    level = (fields[6] as? Long)?.toInt(),
+                    exp = (fields[7] as? Long)?.toInt(),
+                    functionalAddr = funcAddr,
+                    informationalAddr = infoAddr
+                )
+            }
+        }
+        return null
     }
 }
