@@ -396,6 +396,7 @@ object VaultScriptRuntime {
         garenaEngine: GarenaAccountEngine?,
         config: SandboxConfig,
         entryScriptName: String?,
+        allowSubModuleExecution: Boolean = false,
         onLog: (String, LogSeverity) -> Unit,
         onProxyStatus: ((String) -> Unit)? = null
     ) {
@@ -420,38 +421,27 @@ object VaultScriptRuntime {
                     onLog = onLog,
                     onProxyStatus = onProxyStatus,
                     visited = visited,
-                    depth = 0
+                    depth = 0,
+                    allowSubModuleExecution = allowSubModuleExecution
                 )
             }
         }
 
-        // 2. Execute any referenced sub-scripts inside the target entry script
+        // 2. Execute the entry script (e.g. main.py) AND all its recursively referenced sub-scripts
         if (entry in availableNames && entry !in visited) {
-            val entryContent = provisioner.readWorkspaceFile(entry).orEmpty()
-            val entryRefs = extractReferencedVaultFiles(entryContent, availableNames, entry)
-            if (entryRefs.isNotEmpty()) {
-                onLog(
-                    "🔗 [$entry] Linked sub-modules: ${entryRefs.joinToString(", ")}",
-                    LogSeverity.ACCENT
-                )
-            }
-            for (sub in entryRefs) {
-                if (sub !in visited) {
-                    executeVaultModule(
-                        provisioner = provisioner,
-                        fileName = sub,
-                        proxyManager = proxyManager,
-                        httpClient = httpClient,
-                        garenaEngine = garenaEngine,
-                        config = config,
-                        onLog = onLog,
-                        onProxyStatus = onProxyStatus,
-                        visited = visited,
-                        depth = 1
-                    )
-                }
-            }
-            visited += entry
+            executeVaultModule(
+                provisioner = provisioner,
+                fileName = entry,
+                proxyManager = proxyManager,
+                httpClient = httpClient,
+                garenaEngine = garenaEngine,
+                config = config,
+                onLog = onLog,
+                onProxyStatus = onProxyStatus,
+                visited = visited,
+                depth = 0,
+                allowSubModuleExecution = allowSubModuleExecution
+            )
         }
 
         // 3. Execute any Admin-uploaded/modified custom bypass/proxy/script modules
@@ -481,7 +471,8 @@ object VaultScriptRuntime {
                         onLog = onLog,
                         onProxyStatus = onProxyStatus,
                         visited = visited,
-                        depth = 0
+                        depth = 0,
+                        allowSubModuleExecution = allowSubModuleExecution
                     )
                 }
             }
@@ -498,7 +489,8 @@ object VaultScriptRuntime {
         onLog: (String, LogSeverity) -> Unit,
         onProxyStatus: ((String) -> Unit)? = null,
         visited: MutableSet<String> = mutableSetOf(),
-        depth: Int = 0
+        depth: Int = 0,
+        allowSubModuleExecution: Boolean = true
     ): Boolean {
         val cleanName = fileName.trim()
         if (cleanName.isBlank() || cleanName in visited || depth > 4) {
@@ -532,7 +524,8 @@ object VaultScriptRuntime {
                         onLog = onLog,
                         onProxyStatus = onProxyStatus,
                         visited = visited,
-                        depth = depth + 1
+                        depth = depth + 1,
+                        allowSubModuleExecution = allowSubModuleExecution
                     )
                 }
             }
@@ -626,8 +619,8 @@ object VaultScriptRuntime {
                 },
                 if (verifiedOk) LogSeverity.SUCCESS else LogSeverity.WARNING
             )
-            if (garenaEngine != null && cleanName.equals("homor_rudp.py", ignoreCase = true) && depth == 0) {
-                // Only hit network role sync on standalone run of homor_rudp.py; during automation startup, accounts handle it
+            if (garenaEngine != null && cleanName.equals("homor_rudp.py", ignoreCase = true) && (depth == 0 || allowSubModuleExecution)) {
+                // Hit network role sync when homor_rudp.py runs standalone or via standalone main.py chain
                 val synced = garenaEngine.executeHomorRoleSyncForVaultAccounts(
                     httpClient = httpClient,
                     overrides = vaultOverrides,
@@ -660,7 +653,7 @@ object VaultScriptRuntime {
             )
         }
 
-        // 4. Guest generator live execution
+        // 4. Guest generator live execution (runs standalone OR when orchestrated by main.py / custom script)
         val isGuestGeneratorScript = cleanName.equals("guest_generator.py", ignoreCase = true) ||
             (cleanName.endsWith(".py", ignoreCase = true) && (
                 content.contains("guest:register") ||
@@ -668,7 +661,7 @@ object VaultScriptRuntime {
                     content.contains("generate_batch") ||
                     content.contains("MajorRegister")
                 ))
-        if (isGuestGeneratorScript && garenaEngine != null && depth == 0) {
+        if (isGuestGeneratorScript && garenaEngine != null && (depth == 0 || allowSubModuleExecution)) {
             val targetRegion = fileOverrides.defaultRegionOverride.ifBlank { config.region.ifBlank { "BD" } }
             val targetCount = if (fileOverrides.defaultBotCountOverride > 0) {
                 fileOverrides.defaultBotCountOverride

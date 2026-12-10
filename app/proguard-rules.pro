@@ -3,8 +3,44 @@
 -keepclassmembers class com.example.** { *; }
 
 # Keep Android Jetpack Lifecycle / Room / Coroutines reflection members
--keepattributes Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,SourceFile,LineNumberTable
 -keep class * extends androidx.room.RoomDatabase { *; }
+
+# ==============================================================================
+# Google Gson R8 / ProGuard Troubleshooting Rules
+# Reference: https://github.com/google/gson/blob/main/Troubleshooting.md
+# ==============================================================================
+# Preserve Gson generic TypeToken subclasses, custom TypeAdapters, and factories
+-keep class com.google.gson.reflect.TypeToken { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+-keep class * extends com.google.gson.TypeAdapter
+-keep class * implements com.google.gson.TypeAdapterFactory
+-keep class * implements com.google.gson.JsonSerializer
+-keep class * implements com.google.gson.JsonDeserializer
+
+# Prevent R8/ProGuard from stripping or breaking fields marked @SerializedName
+# and ensure no-arg constructors remain intact (avoids Unsafe null-field pitfalls)
+-keep @interface com.google.gson.annotations.SerializedName
+-keepclassmembers,allowobfuscation class * {
+    @com.google.gson.annotations.SerializedName <fields>;
+}
+-keepclassmembers class com.example.data.remote.** {
+    <init>(...);
+    <fields>;
+    <methods>;
+}
+-dontwarn com.google.gson.**
+
+# Firebase Realtime Database, Firestore, & Analytics model serialization keep rules
+-keepclassmembers class * {
+    @com.google.firebase.database.PropertyName <fields>;
+    @com.google.firebase.database.PropertyName <methods>;
+    @com.google.firebase.firestore.PropertyName <fields>;
+    @com.google.firebase.firestore.PropertyName <methods>;
+}
+-keep class com.google.firebase.database.** { *; }
+-keep class com.google.firebase.analytics.** { *; }
+
 -dontwarn kotlinx.coroutines.**
 -dontwarn okhttp3.**
 -dontwarn okio.**

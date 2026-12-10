@@ -49,9 +49,16 @@ object EngineRuntimeController {
     private val logSeq = AtomicLong(1L)
 
     private var botJob: Job? = null
+    private var tgBotJob: Job? = null
 
     private val _snapshot = MutableStateFlow(RuntimeEngineSnapshot())
     val snapshot: StateFlow<RuntimeEngineSnapshot> = _snapshot.asStateFlow()
+
+    private val _tgFailoverStatus = MutableStateFlow("BOT STOPPED")
+    val tgFailoverStatus: StateFlow<String> = _tgFailoverStatus.asStateFlow()
+
+    private val _tgBotRunning = MutableStateFlow(false)
+    val tgBotRunning: StateFlow<Boolean> = _tgBotRunning.asStateFlow()
 
     private val _logs = MutableStateFlow(
         listOf(
@@ -92,6 +99,53 @@ object EngineRuntimeController {
     }
 
     fun isRunning(): Boolean = botJob?.isActive == true
+
+    fun isTelegramBotRunning(): Boolean = tgBotJob?.isActive == true
+
+    fun startTelegramBotLoop(
+        context: Context,
+        shieldId: String,
+        botEngine: com.example.engine.TelegramBotEngine,
+        policyProvider: () -> com.example.data.remote.AdminControlPolicy,
+        onPolicyMutated: suspend (com.example.data.remote.AdminControlPolicy) -> Unit
+    ) {
+        val appContext = context.applicationContext
+        if (tgBotJob?.isActive == true) return
+        _tgBotRunning.value = true
+        val initialPolicy = policyProvider()
+        val label = initialPolicy.telegramBotUsername.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "TG Bot"
+        BotRunnerService.startOrUpdate(
+            appContext,
+            statusText = if (isRunning()) "Automation + $label active in background" else "$label polling 24/7 in background"
+        )
+        tgBotJob = scope.launch {
+            try {
+                botEngine.runBotPollingLoop(
+                    shieldId = shieldId,
+                    policyProvider = policyProvider,
+                    onPolicyMutated = onPolicyMutated,
+                    onFailoverStatus = { status -> _tgFailoverStatus.value = status },
+                    onLog = ::appendLog
+                )
+            } finally {
+                _tgBotRunning.value = false
+                if (!isRunning()) {
+                    BotRunnerService.stopService(appContext)
+                }
+            }
+        }
+    }
+
+    fun stopTelegramBotLoop(context: Context) {
+        val appContext = context.applicationContext
+        tgBotJob?.cancel()
+        tgBotJob = null
+        _tgBotRunning.value = false
+        _tgFailoverStatus.value = "BOT STOPPED"
+        if (!isRunning()) {
+            BotRunnerService.stopService(appContext)
+        }
+    }
 
     fun startAutomation(
         context: Context,
@@ -163,6 +217,7 @@ object EngineRuntimeController {
                 garenaEngine = garenaEngine,
                 config = startupConfig,
                 entryScriptName = targetScriptName ?: "main.py",
+                allowSubModuleExecution = !targetScriptName.isNullOrBlank() && targetScriptName != "main.py",
                 onLog = ::appendLog,
                 onProxyStatus = { proxyLabel ->
                     _snapshot.update { it.copy(activeProxyLabel = proxyLabel) }
@@ -217,7 +272,9 @@ object EngineRuntimeController {
                             isRunning = false
                         )
                     }
-                    BotRunnerService.stopService(appContext)
+                    if (!isTelegramBotRunning()) {
+                        BotRunnerService.stopService(appContext)
+                    }
                 }
             }
         }
@@ -240,7 +297,11 @@ object EngineRuntimeController {
                 isRunning = false
             )
         }
-        BotRunnerService.stopService(context.applicationContext)
+        if (!isTelegramBotRunning()) {
+            BotRunnerService.stopService(context.applicationContext)
+        } else {
+            BotRunnerService.startOrUpdate(context.applicationContext, "Telegram Bot polling 24/7 in background")
+        }
         if (!logMessage.isNullOrBlank()) {
             appendLog(logMessage, logSeverity)
         } else if (wasRunning) {

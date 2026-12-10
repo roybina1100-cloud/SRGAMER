@@ -1,6 +1,27 @@
 <resources>
-    <string name="app_name">SR TermHost</string>
-    <string name="header_title">SR TERMHOST</string>
+    <string name="app_name">SR GAMER OWNER</string>
+    <string name="header_title">SR GAMER OWNER</string>
+    <string name="splash_brand_title">SR GAMER OWNER</string>
+    <string name="splash_status_live">Cloud Vault Live</string>
+
+    <!-- VIP License Gate -->
+    <string name="vip_badge_exclusive">EXCLUSIVE VIP</string>
+    <string name="vip_device_shield_label">Device Shield ID</string>
+    <string name="vip_key_input_label">VIP Key</string>
+    <string name="vip_activate_button">Activate VIP Key</string>
+    <string name="vip_perks_header">VIP LOUNGE SYSTEM PERKS</string>
+    <string name="vip_pro_tier_badge">PRO TIER</string>
+    <string name="vip_perk_priority_title">Priority Engine</string>
+    <string name="vip_perk_priority_desc">Turbo launch &amp; proxy route</string>
+    <string name="vip_perk_royal_title">Royal Wing Shield</string>
+    <string name="vip_perk_royal_desc">Encrypted vault protection</string>
+    <string name="vip_perk_macro_title">Macro Commands</string>
+    <string name="vip_perk_macro_desc">VIP &amp; Normal Termux CLI</string>
+    <string name="vip_perk_binding_title">Shield Binding</string>
+    <string name="vip_perk_binding_desc">Server-clock sync lock</string>
+    <string name="vip_sync_status_button">Sync Status</string>
+    <string name="vip_continue_free_button">Open Free Console (VIP Optional)</string>
+
     <string name="status_ready">Ready</string>
     <string name="status_running">Running</string>
     <string name="status_stopped">Stopped</string>
@@ -18,19 +39,25 @@
     <string name="action_stop">STOP</string>
     <string name="action_restart">RESTART</string>
     <string name="command_hint">Enter Termux command...</string>
-    <string name="cd_terminal_icon">SR TermHost icon</string>
+    <string name="command_locked_hint">Input locked by Admin</string>
+    <string name="cd_terminal_icon">SR GAMER OWNER icon</string>
+    <string name="cd_emblem">SR GAMER OWNER emblem</string>
     <string name="cd_settings">Open settings</string>
     <string name="cd_lock_status">License lock status</string>
     <string name="cd_send_command">Send command</string>
     <string name="cd_close">Close</string>
+    <string name="cd_back">Navigate back</string>
     <string name="cd_copy">Copy to clipboard</string>
     <string name="cd_delete">Revoke and delete key</string>
+    <string name="cd_toggle_visibility">Toggle key visibility</string>
+    <string name="cd_sync_status">Sync status with Firebase</string>
+    <string name="cd_fx_toggle">Toggle glow effects</string>
 
     <!-- License Dialog -->
     <string name="license_dialog_title">LICENSE KEY VERIFICATION</string>
     <string name="license_dialog_subtitle">Enter a valid license key to unlock bot execution and sandbox tools.</string>
     <string name="license_input_label">License Key</string>
-    <string name="license_input_placeholder">SR-XXXX-XXXX-XXXX-XXXX</string>
+    <string name="license_input_placeholder">SR-GAMER-XXXXXX</string>
     <string name="license_verify_button">VERIFY &amp; UNLOCK</string>
     <string name="license_active_banner">License Active</string>
     <string name="license_deactivate_button">LOCK SESSION</string>
@@ -46,19 +73,29 @@
     <string name="settings_auto_recover_label">Auto-Fallback to Verified Pool</string>
     <string name="settings_auto_recover_desc">Automatically recover with bundled accounts if Garena rate-limits registration</string>
     <string name="settings_workspace_files_label">Bundled Workspace &amp; Requirements</string>
-    <string name="settings_admin_access_button">Admin Access</string>
+    <string name="settings_admin_access_button">Admin Control Center</string>
     <string name="settings_save_button">SAVE CONFIG</string>
 
-    <!-- Admin Access & Panel -->
+    <!-- Admin Control Center -->
+    <string name="admin_center_title">ADMIN CONTROL CENTER</string>
+    <string name="admin_center_subtitle">SR OWNER</string>
+    <string name="admin_sign_out_btn">Sign Out Admin</string>
+    <string name="admin_tab_overview">Overview</string>
+    <string name="admin_tab_keys">Keys</string>
+    <string name="admin_tab_tg_bot">TG Bot</string>
+    <string name="admin_tab_files">Files/ZIP</string>
+    <string name="admin_tab_free_post">Free Post</string>
+    <string name="admin_tab_devices">Devices</string>
+    <string name="admin_tab_security">Security</string>
+    <string name="admin_tab_studio">Studio</string>
+
     <string name="admin_gate_title">ADMIN AUTHENTICATION</string>
-    <string name="admin_gate_subtitle">Enter administrator authorization key to manage license keys.</string>
+    <string name="admin_gate_subtitle">Enter administrator authorization key to open Admin Control Center.</string>
     <string name="admin_gate_key_label">Authorization Key</string>
     <string name="admin_gate_unlock">AUTHORIZE</string>
-    <string name="admin_gate_invalid">Invalid authorization key</string>
-    <string name="admin_panel_title">ADMIN LICENSE CONSOLE</string>
+    <string name="admin_panel_title">ADMIN CONTROL CENTER</string>
     <string name="admin_max_devices_label">Max Devices (Min 1)</string>
     <string name="admin_expiry_duration_label">Expiry Duration (Min 1 Minute)</string>
-    <string name="admin_custom_label">Custom</string>
     <string name="admin_custom_devices_hint">Devices</string>
     <string name="admin_custom_duration_hint">Duration</string>
     <string name="admin_note_label">Key Label (Optional)</string>
@@ -69,9 +106,6 @@
     <string name="admin_key_copied">License key copied</string>
     <string name="admin_reset_button">Reset</string>
     <string name="admin_key_reset_done">License key reset cleanly</string>
-    <string name="admin_tab_keys">Keys</string>
-    <string name="admin_tab_files">Files</string>
-    <string name="admin_tab_maintenance">Maintenance</string>
     <string name="admin_upload_zip">Upload ZIP</string>
     <string name="admin_upload_file">Upload File</string>
     <string name="admin_restore_defaults">Restore Default Files</string>
@@ -79,16 +113,16 @@
     <string name="admin_save_code">SAVE MODULE</string>
     <string name="cd_delete_module">Delete module from vault</string>
     <string name="cd_run_module">Run module</string>
-    <string name="admin_maintenance_toggle_label">Maintenance Mode</string>
-    <string name="admin_maintenance_toggle_desc">Block START and ask users to join your Telegram channel</string>
+    <string name="admin_maintenance_toggle_label">Server Under Maintenance</string>
+    <string name="admin_maintenance_toggle_desc">Display full-screen maintenance lock to non-admin clients.</string>
     <string name="admin_telegram_url_label">Telegram Channel Link</string>
     <string name="admin_telegram_url_hint">https://t.me/your_channel or @username</string>
     <string name="admin_maintenance_msg_label">Maintenance Notice</string>
-    <string name="admin_save_maintenance">SAVE MAINTENANCE SETTINGS</string>
-    <string name="maintenance_dialog_title">SERVER MAINTENANCE</string>
+    <string name="admin_save_maintenance">SAVE POLICY TO CLOUD VAULT</string>
+    <string name="maintenance_dialog_title">SERVER UNDER MAINTENANCE</string>
     <string name="maintenance_join_telegram">JOIN TELEGRAM CHANNEL</string>
     <string name="maintenance_close">CLOSE</string>
-    <string name="maintenance_saved_toast">Maintenance settings saved</string>
+    <string name="maintenance_saved_toast">Cloud policy saved</string>
     <string name="maintenance_no_link_toast">No Telegram link configured yet</string>
 
     <!-- Proxy & Settings -->
@@ -104,11 +138,11 @@
     <string name="hud_tab_deps">FILES &amp; DEPS</string>
 
     <!-- Google Sign-In Cloud Sync -->
-    <string name="auth_title">SR TERMHOST CLOUD SYNC</string>
-    <string name="auth_subtitle">Connect your Google account to sync encrypted keys, vault scripts, and sandbox settings across devices.</string>
+    <string name="auth_title">SR GAMER OWNER CLOUD SYNC</string>
+    <string name="auth_subtitle">Connect your Google account to sync encrypted keys, vault scripts, and cloud controls across devices.</string>
     <string name="auth_sign_in_google">Sign in with Google</string>
     <string name="auth_checking_session">Checking saved Google session...</string>
     <string name="auth_sign_out">Sign Out</string>
     <string name="auth_connect_google">Connect Google</string>
-    <string name="auth_local_mode">Local Storage Mode (No Sign-Up)</string>
+    <string name="auth_local_mode">Realtime DB Active • Local Mode</string>
 </resources>

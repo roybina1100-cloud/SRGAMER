@@ -3,7 +3,9 @@ package com.example.data.local
 import android.annotation.SuppressLint
 import android.content.Context
 import android.provider.Settings
+import com.example.data.remote.AdminControlPolicy
 import com.example.data.remote.FirestoreRepository
+import com.example.data.remote.RealtimeVaultSyncRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -21,7 +23,9 @@ data class LicenseKeySummary(
     val expiresAtMs: Long?,
     val boundDevices: List<String>,
     val isRevoked: Boolean,
-    val note: String
+    val note: String,
+    val allowUserReset: Boolean = true,
+    val resetCount: Int = 0
 ) {
     fun isExpired(nowMs: Long): Boolean = expiresAtMs != null && nowMs >= expiresAtMs
 
@@ -42,11 +46,17 @@ sealed interface LicenseValidationResult {
     data class Invalid(val reason: String) : LicenseValidationResult
 }
 
+sealed interface LicenseResetOutcome {
+    data class Success(val key: LicenseKeySummary) : LicenseResetOutcome
+    data class Rejected(val reason: String) : LicenseResetOutcome
+}
+
 class LicenseManager(
     private val context: Context,
     private val dao: LicenseDao,
     private val prefs: AppPreferences,
-    private val firestoreRepo: FirestoreRepository
+    private val firestoreRepo: FirestoreRepository,
+    private val rtdbRepo: RealtimeVaultSyncRepository? = null
 ) {
     private val secureRandom = SecureRandom()
 
@@ -56,6 +66,9 @@ class LicenseManager(
 
     fun observeCloudLicenses(): Flow<List<LicenseKeySummary>> =
         firestoreRepo.observeLicenses()
+
+    fun observeRealtimeLicenses(): Flow<List<LicenseKeySummary>>? =
+        rtdbRepo?.observeLicenses()
 
     @SuppressLint("HardwareIds")
     suspend fun getCurrentDeviceId(): String {
@@ -85,20 +98,24 @@ class LicenseManager(
     suspend fun createLicenseKey(
         maxDevices: Int,
         durationMinutes: Long,
-        note: String = ""
+        note: String = "",
+        prefix: String = "SR",
+        allowUserReset: Boolean = true
     ): Result<LicenseCreateOutcome> {
         val safeDevices = maxDevices.coerceIn(1, 1000)
         val safeMinutes = durationMinutes.coerceIn(1L, 5256000L)
-        var code = generateReadableCode()
+        var code = generateReadableCode(prefix)
         while (dao.getKey(code) != null) {
-            code = generateReadableCode()
+            code = generateReadableCode(prefix)
         }
 
         val cloudResult = firestoreRepo.createLicense(
             keyCode = code,
             maxDevices = safeDevices,
             durationMinutes = safeMinutes,
-            note = note
+            note = note,
+            allowUserReset = allowUserReset,
+            resetCount = 0
         )
         val summary = cloudResult.getOrElse {
             LicenseKeySummary(
@@ -110,23 +127,24 @@ class LicenseManager(
                 expiresAtMs = null,
                 boundDevices = emptyList(),
                 isRevoked = false,
-                note = note.trim().take(120)
+                note = note.trim().take(120),
+                allowUserReset = allowUserReset,
+                resetCount = 0
             )
         }
-        // Always persist locally too; keys are only ever deleted on explicit Admin delete.
+        val rtdbResult = rtdbRepo?.upsertLicense(summary)
         cacheLocally(summary)
+        val isSynced = cloudResult.isSuccess || rtdbResult?.isSuccess == true
+        val errMsg = if (isSynced) null else (rtdbResult?.exceptionOrNull()?.localizedMessage ?: cloudResult.exceptionOrNull()?.localizedMessage)
         return Result.success(
             LicenseCreateOutcome(
                 key = summary,
-                syncedToCloud = cloudResult.isSuccess,
-                cloudError = cloudResult.exceptionOrNull()?.localizedMessage
+                syncedToCloud = isSynced,
+                cloudError = errMsg
             )
         )
     }
 
-    /**
-     * Backfills any locally-created keys into Firestore if they are not yet present in the cloud stream.
-     */
     suspend fun syncLocalKeysToCloud(cloudKeys: List<LicenseKeySummary>): Int {
         val cloudCodes = cloudKeys.map { it.keyCode }.toHashSet()
         val localKeys = localKeysFlow.first()
@@ -142,9 +160,12 @@ class LicenseManager(
                     firstActivatedAtMs = local.firstActivatedAtMs,
                     expiresAtMs = local.expiresAtMs,
                     boundDevices = local.boundDevices,
-                    isRevoked = local.isRevoked
+                    isRevoked = local.isRevoked,
+                    allowUserReset = local.allowUserReset,
+                    resetCount = local.resetCount
                 )
-                if (res.isSuccess) syncedCount++
+                val rtdbRes = rtdbRepo?.upsertLicense(local)
+                if (res.isSuccess || rtdbRes?.isSuccess == true) syncedCount++
             }
         }
         return syncedCount
@@ -152,16 +173,32 @@ class LicenseManager(
 
     suspend fun verifyAndActivateKey(
         rawInput: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        blockedShieldIds: Set<String> = emptySet()
     ): LicenseValidationResult {
         val normalized = rawInput.trim().uppercase()
         if (normalized.isBlank()) {
-            return LicenseValidationResult.Invalid("Please enter a license key.")
+            return LicenseValidationResult.Invalid("Please enter a VIP or License key.")
         }
 
-        val cloudLookup = firestoreRepo.getLicenseByCode(normalized).getOrNull()
-        val summary = cloudLookup ?: dao.getKey(normalized)?.toSummary()
-            ?: return LicenseValidationResult.Invalid("Invalid or unrecognized license key.")
+        val deviceId = getCurrentDeviceId()
+        val shieldId = computeShieldId(deviceId)
+        if (shieldId in blockedShieldIds || deviceId in blockedShieldIds) {
+            rtdbRepo?.logTamperAlert(shieldId, "Blocked device attempted key activation ($normalized)")
+            return LicenseValidationResult.Invalid("This Device Shield ($shieldId) is blocked by Admin.")
+        }
+
+        val firestoreLookup = firestoreRepo.getLicenseByCode(normalized).getOrNull()
+        val rtdbLookup = if (firestoreLookup == null) {
+            rtdbRepo?.getLicenseByCode(normalized)?.getOrNull()
+        } else {
+            null
+        }
+        val summary = firestoreLookup ?: rtdbLookup ?: dao.getKey(normalized)?.toSummary()
+        if (summary == null) {
+            rtdbRepo?.logTamperAlert(shieldId, "Invalid key attempt: $normalized")
+            return LicenseValidationResult.Invalid("Invalid or unrecognized license key.")
+        }
 
         if (summary.isRevoked) {
             cacheLocally(summary)
@@ -170,12 +207,11 @@ class LicenseManager(
 
         if (summary.expiresAtMs != null && nowMs >= summary.expiresAtMs) {
             cacheLocally(summary)
-            return LicenseValidationResult.Invalid("This license key has expired (Admin can reset it).")
+            return LicenseValidationResult.Invalid("This license key has expired (reset or renew).")
         }
 
-        val deviceId = getCurrentDeviceId()
         val boundDevices = summary.boundDevices.toMutableList()
-        val alreadyBound = boundDevices.contains(deviceId)
+        val alreadyBound = boundDevices.contains(deviceId) || boundDevices.contains(shieldId)
         if (!alreadyBound && boundDevices.size >= summary.maxDevices) {
             cacheLocally(summary)
             return LicenseValidationResult.Invalid(
@@ -186,26 +222,31 @@ class LicenseManager(
         val updatedDevices = if (alreadyBound) boundDevices else (boundDevices + deviceId)
         val firstActivated = summary.firstActivatedAtMs ?: nowMs
         val expiresAt = summary.expiresAtMs ?: (firstActivated + summary.durationMinutes * 60_000L)
-
-        if (!alreadyBound || summary.firstActivatedAtMs == null) {
-            val cloudUpdate = firestoreRepo.bindDeviceToLicense(
-                keyCode = summary.keyCode,
-                boundDevices = updatedDevices,
-                firstActivatedAtMs = firstActivated,
-                expiresAtMs = expiresAt
-            )
-            if (cloudUpdate.isFailure && cloudLookup != null) {
-                return LicenseValidationResult.Invalid(
-                    cloudUpdate.exceptionOrNull()?.localizedMessage ?: "Cloud verification failed."
-                )
-            }
-        }
-
         val updatedSummary = summary.copy(
             firstActivatedAtMs = firstActivated,
             expiresAtMs = expiresAt,
             boundDevices = updatedDevices
         )
+
+        if (!alreadyBound || summary.firstActivatedAtMs == null) {
+            val fsUpdate = if (firestoreLookup != null) {
+                firestoreRepo.bindDeviceToLicense(
+                    keyCode = summary.keyCode,
+                    boundDevices = updatedDevices,
+                    firstActivatedAtMs = firstActivated,
+                    expiresAtMs = expiresAt
+                )
+            } else {
+                Result.failure(IllegalStateException("Firestore lookup absent"))
+            }
+            val rtdbUpdate = rtdbRepo?.upsertLicense(updatedSummary)
+            if (firestoreLookup != null && fsUpdate.isFailure && rtdbUpdate?.isSuccess != true) {
+                return LicenseValidationResult.Invalid(
+                    fsUpdate.exceptionOrNull()?.localizedMessage ?: "Cloud verification failed."
+                )
+            }
+        }
+
         cacheLocally(updatedSummary)
         prefs.setActiveLicenseKey(updatedSummary.keyCode)
         return LicenseValidationResult.Valid(updatedSummary)
@@ -219,8 +260,13 @@ class LicenseManager(
             return LicenseValidationResult.Invalid("No active license key.")
         }
         val normalized = keyCode.trim().uppercase()
-        val cloudLookup = firestoreRepo.getLicenseByCode(normalized).getOrNull()
-        val summary = cloudLookup ?: dao.getKey(normalized)?.toSummary()
+        val firestoreLookup = firestoreRepo.getLicenseByCode(normalized).getOrNull()
+        val rtdbLookup = if (firestoreLookup == null) {
+            rtdbRepo?.getLicenseByCode(normalized)?.getOrNull()
+        } else {
+            null
+        }
+        val summary = firestoreLookup ?: rtdbLookup ?: dao.getKey(normalized)?.toSummary()
             ?: return LicenseValidationResult.Invalid("License key was removed by Admin.")
 
         cacheLocally(summary)
@@ -232,29 +278,69 @@ class LicenseManager(
             return LicenseValidationResult.Invalid("License key expired.")
         }
         val deviceId = getCurrentDeviceId()
-        if (!summary.boundDevices.contains(deviceId)) {
+        val shieldId = computeShieldId(deviceId)
+        if (!summary.boundDevices.contains(deviceId) && !summary.boundDevices.contains(shieldId)) {
             return LicenseValidationResult.Invalid("Key was reset or device authorization cleared.")
         }
         return LicenseValidationResult.Valid(summary)
     }
 
+    suspend fun resetKeyByUser(rawKey: String, policy: AdminControlPolicy): LicenseResetOutcome {
+        if (!policy.allowUserKeyReset) {
+            return LicenseResetOutcome.Rejected("User key self-reset is currently disabled by Admin.")
+        }
+        val code = rawKey.trim().uppercase()
+        if (code.isBlank()) {
+            return LicenseResetOutcome.Rejected("Provide a valid license key code to reset.")
+        }
+        val existing = firestoreRepo.getLicenseByCode(code).getOrNull()
+            ?: rtdbRepo?.getLicenseByCode(code)?.getOrNull()
+            ?: dao.getKey(code)?.toSummary()
+            ?: return LicenseResetOutcome.Rejected("License key '$code' was not found.")
+
+        if (existing.isRevoked) {
+            return LicenseResetOutcome.Rejected("Revoked keys cannot be self-reset. Contact Admin.")
+        }
+        if (!existing.allowUserReset) {
+            return LicenseResetOutcome.Rejected("Self-reset is locked on this key by Admin.")
+        }
+        if (existing.resetCount >= policy.userMaxResetsPerKey.coerceAtLeast(1)) {
+            return LicenseResetOutcome.Rejected(
+                "Reset quota reached (${existing.resetCount}/${policy.userMaxResetsPerKey}). Contact Admin."
+            )
+        }
+
+        val updated = existing.copy(
+            boundDevices = emptyList(),
+            firstActivatedAtMs = null,
+            expiresAtMs = null,
+            isRevoked = false,
+            resetCount = existing.resetCount + 1
+        )
+        firestoreRepo.resetLicense(code, updated.resetCount)
+        rtdbRepo?.upsertLicense(updated)
+        cacheLocally(updated)
+        return LicenseResetOutcome.Success(updated)
+    }
+
     suspend fun deactivateSession() {
-        // Only clears active local session pointer; NEVER deletes key from Firestore or Room.
         prefs.setActiveLicenseKey(null)
     }
 
     suspend fun resetKey(keyCode: String): Result<Unit> {
-        val cloudRes = firestoreRepo.resetLicense(keyCode)
-        val existing = dao.getKey(keyCode)
+        val existing = dao.getKey(keyCode)?.toSummary()
+            ?: rtdbRepo?.getLicenseByCode(keyCode)?.getOrNull()
+        val nextCount = (existing?.resetCount ?: 0)
+        val cloudRes = firestoreRepo.resetLicense(keyCode, nextCount)
         if (existing != null) {
-            dao.upsertKey(
-                existing.copy(
-                    boundDeviceIdsJson = "[]",
-                    firstActivatedAtMs = null,
-                    expiresAtMs = null,
-                    isRevoked = false
-                )
+            val resetSummary = existing.copy(
+                boundDevices = emptyList(),
+                firstActivatedAtMs = null,
+                expiresAtMs = null,
+                isRevoked = false
             )
+            cacheLocally(resetSummary)
+            rtdbRepo?.upsertLicense(resetSummary)
         }
         return cloudRes
     }
@@ -263,13 +349,26 @@ class LicenseManager(
         val cloudRes = firestoreRepo.toggleRevokeLicense(keyCode, revoked)
         val existing = dao.getKey(keyCode)
         if (existing != null) {
-            dao.upsertKey(existing.copy(isRevoked = revoked))
+            val updated = existing.copy(isRevoked = revoked)
+            dao.upsertKey(updated)
+            rtdbRepo?.upsertLicense(updated.toSummary())
         }
         return cloudRes
     }
 
+    suspend fun toggleKeyResettable(keyCode: String, allowReset: Boolean): Result<Unit> {
+        val existing = dao.getKey(keyCode)?.toSummary()
+            ?: rtdbRepo?.getLicenseByCode(keyCode)?.getOrNull()
+            ?: return Result.failure(IllegalArgumentException("Key not found"))
+        val updated = existing.copy(allowUserReset = allowReset)
+        cacheLocally(updated)
+        rtdbRepo?.upsertLicense(updated)
+        return Result.success(Unit)
+    }
+
     suspend fun deleteKey(keyCode: String): Result<Unit> {
         val cloudRes = firestoreRepo.deleteLicense(keyCode)
+        rtdbRepo?.deleteLicense(keyCode)
         dao.deleteKey(keyCode)
         return cloudRes
     }
@@ -289,19 +388,31 @@ class LicenseManager(
                 expiresAtMs = summary.expiresAtMs,
                 boundDeviceIdsJson = encodeDeviceIds(summary.boundDevices),
                 isRevoked = summary.isRevoked,
-                note = summary.note
+                note = summary.note,
+                allowUserReset = summary.allowUserReset,
+                resetCount = summary.resetCount
             )
         )
     }
 
-    private fun generateReadableCode(): String {
+    fun previewKeyPattern(prefix: String = "SR-GAMER"): String = generateReadableCode(prefix)
+
+    private fun generateReadableCode(prefix: String = "SR"): String {
         val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         fun block(len: Int): String = buildString(len) {
             repeat(len) {
                 append(alphabet[secureRandom.nextInt(alphabet.length)])
             }
         }
-        return "SR-${block(4)}-${block(4)}-${block(4)}-${block(4)}"
+        val cleanPrefix = prefix.trim().uppercase()
+            .replace(Regex("[^A-Z0-9-]"), "")
+            .trim('-')
+            .ifBlank { "SR" }
+        return if (cleanPrefix == "SR") {
+            "SR-${block(4)}-${block(4)}-${block(4)}-${block(4)}"
+        } else {
+            "$cleanPrefix-${block(6)}"
+        }
     }
 
     private fun LicenseKeyEntity.toSummary(): LicenseKeySummary = LicenseKeySummary(
@@ -313,10 +424,20 @@ class LicenseManager(
         expiresAtMs = expiresAtMs,
         boundDevices = parseDeviceIds(boundDeviceIdsJson),
         isRevoked = isRevoked,
-        note = note
+        note = note,
+        allowUserReset = allowUserReset,
+        resetCount = resetCount
     )
 
     companion object {
+        fun computeShieldId(deviceId: String): String {
+            if (deviceId.isBlank()) return "SHIELD-00000"
+            val hash = MessageDigest.getInstance("SHA-256")
+                .digest(deviceId.toByteArray(StandardCharsets.UTF_8))
+            val hex = hash.joinToString("") { "%02X".format(it) }
+            return "SHIELD-${hex.take(5)}"
+        }
+
         fun parseDeviceIds(json: String): List<String> = runCatching {
             val arr = JSONArray(json)
             List(arr.length()) { idx -> arr.getString(idx) }

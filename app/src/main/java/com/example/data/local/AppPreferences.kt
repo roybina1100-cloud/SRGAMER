@@ -8,6 +8,9 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.remote.AdminControlPolicy
+import com.example.security.VaultCipher
+import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
@@ -47,6 +50,8 @@ data class SandboxConfig(
 
 class AppPreferences(private val context: Context) {
 
+    private val gson = Gson()
+
     private object Keys {
         val ACTIVE_LICENSE_KEY = stringPreferencesKey("active_license_key")
         val FALLBACK_DEVICE_ID = stringPreferencesKey("fallback_device_id")
@@ -59,6 +64,7 @@ class AppPreferences(private val context: Context) {
         val MAINTENANCE_ENABLED = booleanPreferencesKey("sandbox_maintenance_enabled")
         val TELEGRAM_CHANNEL_URL = stringPreferencesKey("sandbox_telegram_url")
         val MAINTENANCE_MESSAGE = stringPreferencesKey("sandbox_maintenance_message")
+        val ADMIN_POLICY_ENC = stringPreferencesKey("admin_control_policy_enc")
     }
 
     val activeLicenseKeyFlow: Flow<String?> = context.dataStore.data.map { prefs ->
@@ -79,6 +85,30 @@ class AppPreferences(private val context: Context) {
                 ?.ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
                 ?: SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE
         )
+    }
+
+    val adminPolicyFlow: Flow<AdminControlPolicy> = context.dataStore.data.map { prefs ->
+        val raw = prefs[Keys.ADMIN_POLICY_ENC].orEmpty()
+        if (raw.isBlank()) {
+            AdminControlPolicy()
+        } else {
+            runCatching {
+                val json = VaultCipher.decryptText(raw)
+                gson.fromJson(json, AdminControlPolicy::class.java) ?: AdminControlPolicy()
+            }.getOrDefault(AdminControlPolicy())
+        }
+    }
+
+    suspend fun saveAdminPolicy(policy: AdminControlPolicy) {
+        val json = gson.toJson(policy)
+        val encrypted = VaultCipher.encryptText(json)
+        context.dataStore.edit { prefs ->
+            prefs[Keys.ADMIN_POLICY_ENC] = encrypted
+            prefs[Keys.MAINTENANCE_ENABLED] = policy.maintenanceEnabled
+            prefs[Keys.TELEGRAM_CHANNEL_URL] = policy.telegramChannelUrl.trim()
+            prefs[Keys.MAINTENANCE_MESSAGE] = policy.maintenanceMessage.trim()
+                .ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
+        }
     }
 
     suspend fun setActiveLicenseKey(keyCode: String?) {

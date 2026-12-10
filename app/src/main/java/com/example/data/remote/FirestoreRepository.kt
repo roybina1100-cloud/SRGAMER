@@ -138,7 +138,9 @@ class FirestoreRepository(
         firstActivatedAtMs: Long? = null,
         expiresAtMs: Long? = null,
         boundDevices: List<String> = emptyList(),
-        isRevoked: Boolean = false
+        isRevoked: Boolean = false,
+        allowUserReset: Boolean = true,
+        resetCount: Int = 0
     ): Result<LicenseKeySummary> {
         val safeDevices = maxDevices.coerceIn(1, 1000)
         val safeMinutes = durationMinutes.coerceIn(1L, 5256000L)
@@ -152,7 +154,9 @@ class FirestoreRepository(
             expiresAtMs = expiresAtMs,
             boundDevices = boundDevices.distinct(),
             isRevoked = isRevoked,
-            note = safeNote
+            note = safeNote,
+            allowUserReset = allowUserReset,
+            resetCount = resetCount
         )
 
         val uid = currentUserIdOrNull()
@@ -170,6 +174,8 @@ class FirestoreRepository(
                 "boundDevices" to boundDevices.distinct().take(1000),
                 "revoked" to isRevoked,
                 "note" to encryptedNote,
+                "allowUserReset" to allowUserReset,
+                "resetCount" to resetCount,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -212,7 +218,7 @@ class FirestoreRepository(
         }
     }
 
-    suspend fun resetLicense(keyCode: String): Result<Unit> {
+    suspend fun resetLicense(keyCode: String, resetCount: Int = 0): Result<Unit> {
         if (currentUserIdOrNull() == null) {
             return Result.failure(IllegalStateException("Cloud sync not signed in"))
         }
@@ -225,6 +231,7 @@ class FirestoreRepository(
                     "firstActivatedAtMs" to 0L,
                     "expiresAtMs" to 0L,
                     "revoked" to false,
+                    "resetCount" to resetCount,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -381,7 +388,9 @@ class FirestoreRepository(
         expiresAtMs = expiresAtMs.takeIf { it > 0L },
         boundDevices = boundDevices,
         isRevoked = revoked,
-        note = VaultCipher.decryptText(note)
+        note = VaultCipher.decryptText(note),
+        allowUserReset = allowUserReset,
+        resetCount = resetCount.toInt().coerceAtLeast(0)
     )
 
     @OptIn(ExperimentalCoroutinesApi::class)

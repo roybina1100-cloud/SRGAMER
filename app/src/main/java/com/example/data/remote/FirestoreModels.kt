@@ -36,6 +36,8 @@ data class FirestoreLicenseRecord(
     val boundDevices: List<String> = emptyList(),
     val revoked: Boolean = false,
     val note: String = "",
+    val allowUserReset: Boolean = true,
+    val resetCount: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

@@ -107,7 +107,9 @@ fun SrTermHostScreen(
     onCommandInputChange: (String) -> Unit,
     onSendCommand: () -> Unit,
     onWizardOptionSelected: (String) -> Unit,
+    onQuickMacroSelected: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAdminCenter: () -> Unit,
     onOpenLicenseDialog: () -> Unit,
     onOpenHud: () -> Unit
 ) {
@@ -137,6 +139,8 @@ fun SrTermHostScreen(
             ) {
                 TopHeaderBar(
                     hostStatus = uiState.hostStatus,
+                    isAdminSession = uiState.isAdminSession,
+                    onOpenAdminCenter = onOpenAdminCenter,
                     onSettingsClick = onOpenSettings
                 )
 
@@ -145,6 +149,7 @@ fun SrTermHostScreen(
                     uiState = uiState,
                     imeBottomPx = imeBottomPx,
                     onWizardOptionSelected = onWizardOptionSelected,
+                    onQuickMacroSelected = onQuickMacroSelected,
                     onOpenLicenseDialog = onOpenLicenseDialog,
                     onOpenHud = onOpenHud
                 )
@@ -158,6 +163,7 @@ fun SrTermHostScreen(
 
                 CommandInputBar(
                     value = uiState.commandInput,
+                    inputLocked = uiState.adminPolicy.terminalInputLock && !uiState.isAdminSession,
                     onValueChange = onCommandInputChange,
                     onSend = onSendCommand
                 )
@@ -169,6 +175,8 @@ fun SrTermHostScreen(
 @Composable
 private fun TopHeaderBar(
     hostStatus: HostRuntimeStatus,
+    isAdminSession: Boolean,
+    onOpenAdminCenter: () -> Unit,
     onSettingsClick: () -> Unit
 ) {
     val statusColor = when (hostStatus) {
@@ -254,6 +262,32 @@ private fun TopHeaderBar(
 
             Spacer(modifier = Modifier.weight(1f))
 
+            if (isAdminSession) {
+                Surface(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onOpenAdminCenter)
+                        .testTag("header_admin_shortcut_btn"),
+                    shape = RoundedCornerShape(50),
+                    color = PillAmberBg,
+                    border = BorderStroke(1.dp, NeonAmber)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "OWNER",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonAmber,
+                            maxLines = 1
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+            }
+
             IconButton(
                 onClick = onSettingsClick,
                 modifier = Modifier
@@ -277,6 +311,7 @@ private fun LiveConsoleCard(
     uiState: MainUiState,
     imeBottomPx: Int,
     onWizardOptionSelected: (String) -> Unit,
+    onQuickMacroSelected: (String) -> Unit,
     onOpenLicenseDialog: () -> Unit,
     onOpenHud: () -> Unit
 ) {
@@ -408,6 +443,46 @@ private fun LiveConsoleCard(
                                     text = option.label,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = NeonCyan,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (uiState.adminPolicy.userPanelAiAssistant) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SurfaceElevated.copy(alpha = 0.45f))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf(
+                        "run main.py" to "run main.py",
+                        "run guest_generator.py" to "guest_generator",
+                        "check proxy" to "proxy check",
+                        "pip install -r requirements.txt" to "install deps"
+                    ).forEach { (cmd, label) ->
+                        Surface(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onQuickMacroSelected(cmd) }
+                                .testTag("quick_macro_$label"),
+                            shape = RoundedCornerShape(10.dp),
+                            color = PillAmberBg,
+                            border = BorderStroke(1.dp, NeonAmber.copy(alpha = 0.7f))
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = NeonAmber,
                                     maxLines = 1
                                 )
                             }
@@ -617,6 +692,7 @@ private fun NeonActionPill(
 @Composable
 private fun CommandInputBar(
     value: String,
+    inputLocked: Boolean,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit
 ) {
@@ -626,7 +702,7 @@ private fun CommandInputBar(
             .height(56.dp),
         shape = RoundedCornerShape(28.dp),
         color = SurfaceInput,
-        border = BorderStroke(1.dp, BorderSubtle)
+        border = BorderStroke(1.dp, if (inputLocked) NeonRed.copy(alpha = 0.6f) else BorderSubtle)
     ) {
         Row(
             modifier = Modifier
@@ -640,7 +716,7 @@ private fun CommandInputBar(
                     fontFamily = JetBrainsMonoFontFamily,
                     fontWeight = FontWeight.Bold
                 ),
-                color = NeonCyan
+                color = if (inputLocked) NeonRed else NeonCyan
             )
 
             Spacer(modifier = Modifier.width(10.dp))
@@ -649,31 +725,42 @@ private fun CommandInputBar(
                 modifier = Modifier.weight(1f),
                 contentAlignment = Alignment.CenterStart
             ) {
-                if (value.isEmpty()) {
+                if (inputLocked) {
                     Text(
-                        text = stringResource(R.string.command_hint),
+                        text = stringResource(R.string.command_locked_hint),
                         style = MaterialTheme.typography.bodyLarge,
-                        color = TextSecondary,
+                        color = NeonRed.copy(alpha = 0.85f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                } else {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.command_hint),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    BasicTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("command_input_field"),
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
+                        cursorBrush = SolidColor(NeonCyan),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { onSend() })
+                    )
                 }
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("command_input_field"),
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
-                    cursorBrush = SolidColor(NeonCyan),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { onSend() })
-                )
             }
 
             IconButton(
                 onClick = onSend,
+                enabled = !inputLocked,
                 modifier = Modifier
                     .size(48.dp)
                     .testTag("send_command_button")
@@ -682,7 +769,7 @@ private fun CommandInputBar(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(CircleShape)
-                        .background(NeonCyan),
+                        .background(if (inputLocked) BorderSubtle else NeonCyan),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(

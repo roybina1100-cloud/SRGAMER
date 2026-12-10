@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="admin_firebase_api_key" translatable="false">AIzaSyBlCkQ7V2bCDkGyUTBCOoKW8devFOVSDU0</string>
+    <string name="admin_firebase_auth_domain" translatable="false">admin-panel-d48f2.firebaseapp.com</string>
+    <string name="admin_firebase_database_url" translatable="false">https://admin-panel-d48f2-default-rtdb.firebaseio.com</string>
+    <string name="admin_firebase_project_id" translatable="false">admin-panel-d48f2</string>
+    <string name="admin_firebase_storage_bucket" translatable="false">admin-panel-d48f2.firebasestorage.app</string>
+    <string name="admin_firebase_messaging_sender_id" translatable="false">1034985532107</string>
+    <string name="admin_firebase_app_id" translatable="false">1:1034985532107:web:384a4eb8114d5d0dc5894e</string>
+    <string name="admin_firebase_measurement_id" translatable="false">G-9VMW14YR5B</string>
+</resources>

@@ -4,13 +4,20 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.local.AppPreferences
 import com.example.data.local.LicenseKeySummary
 import com.example.data.local.LicenseManager
 import com.example.data.local.LicenseValidationResult
 import com.example.data.local.SandboxConfig
 import com.example.data.local.SrDatabase
+import com.example.data.remote.AdminControlPolicy
+import com.example.data.remote.BlockedDeviceRecord
+import com.example.data.remote.DevicePresenceInfo
+import com.example.data.remote.FirebaseManager
 import com.example.data.remote.FirestoreRepository
+import com.example.data.remote.RealtimeVaultSyncRepository
+import com.example.data.remote.TamperAlertRecord
 import com.example.engine.ActiveSquadInfo
 import com.example.engine.BotAccount
 import com.example.engine.ClanGlorySummary
@@ -19,6 +26,7 @@ import com.example.engine.ConsoleLogLine
 import com.example.engine.GlorySnapshot
 import com.example.engine.LogSeverity
 import com.example.engine.ProxyManager
+import com.example.engine.RequirementStatus
 import com.example.engine.VaultModuleInfo
 import com.example.engine.WorkspaceDataRepository
 import com.example.engine.WorkspaceProvisioner
@@ -49,12 +57,19 @@ enum class TermuxWizardStage {
     PROXY_MODE
 }
 
+enum class AppEntryStage {
+    SPLASH,
+    VIP_GATE,
+    CONSOLE
+}
+
 data class WizardQuickOption(
     val inputValue: String,
     val label: String
 )
 
 data class MainUiState(
+    val entryStage: AppEntryStage = AppEntryStage.SPLASH,
     val hostStatus: HostRuntimeStatus = HostRuntimeStatus.READY,
     val sandboxLabel: String = "Ready",
     val consoleLogs: List<ConsoleLogLine> = emptyList(),
@@ -64,16 +79,28 @@ data class MainUiState(
     val activeProxyLabel: String = "AUTO POOL",
     val activeLicense: LicenseKeySummary? = null,
     val currentDeviceId: String = "",
+    val deviceShieldId: String = "SHIELD-00000",
+    val isAdminSession: Boolean = false,
     val nowMs: Long = System.currentTimeMillis(),
     val sandboxConfig: SandboxConfig = SandboxConfig(),
+    val adminPolicy: AdminControlPolicy = AdminControlPolicy(),
     val workspaceReport: WorkspaceReport? = null,
     val vaultModules: List<VaultModuleInfo> = emptyList(),
+    val requirements: List<RequirementStatus> = emptyList(),
     val adminFileStatusMessage: String? = null,
+    val latestGeneratedKey: String? = null,
     val loadedAccounts: List<BotAccount> = emptyList(),
     val activeSquads: List<ActiveSquadInfo> = emptyList(),
     val clanHistory: List<ClanGlorySummary> = emptyList(),
     val glorySnapshot: GlorySnapshot = GlorySnapshot(718L, "Synced"),
     val allAdminKeys: List<LicenseKeySummary> = emptyList(),
+    val liveDevices: List<DevicePresenceInfo> = emptyList(),
+    val blockedDevices: List<BlockedDeviceRecord> = emptyList(),
+    val tamperAlerts: List<TamperAlertRecord> = emptyList(),
+    val isTgBotRunning: Boolean = false,
+    val tgFailoverStatus: String = "BOT STOPPED",
+    val isRtdbConnected: Boolean = false,
+    val isSyncingStatus: Boolean = false,
     // Modal visibility
     val showLicenseDialog: Boolean = false,
     val licenseError: String? = null,
@@ -87,6 +114,16 @@ data class MainUiState(
 ) {
     val isLicenseActive: Boolean
         get() = activeLicense != null && !activeLicense.isRevoked && !activeLicense.isExpired(nowMs)
+
+    val isDeviceBlocked: Boolean
+        get() = deviceShieldId.isNotBlank() &&
+            blockedDevices.any { it.shieldId.equals(deviceShieldId, ignoreCase = true) }
+
+    val isForceUpdateBlocked: Boolean
+        get() = adminPolicy.forceUpdateGate && BuildConfig.VERSION_CODE < adminPolicy.minVersionCode
+
+    val effectiveUnlocked: Boolean
+        get() = isAdminSession || isLicenseActive || !adminPolicy.vipOnlyMode
 }
 
 class MainViewModel(
@@ -97,11 +134,14 @@ class MainViewModel(
 
     private val database = SrDatabase.getInstance(appContext)
     private val prefs = AppPreferences(appContext)
-    private val licenseManager = LicenseManager(appContext, database.licenseDao(), prefs, firestoreRepo)
+    private val rtdbRepo = RealtimeVaultSyncRepository(appContext)
+    private val licenseManager = LicenseManager(appContext, database.licenseDao(), prefs, firestoreRepo, rtdbRepo)
     private val provisioner = WorkspaceProvisioner(appContext)
     private val dataRepo = WorkspaceDataRepository(provisioner)
     private val proxyManager = ProxyManager()
     private val commandProcessor = CommandProcessor(provisioner, dataRepo)
+    private val coordinator = OwnerControlCoordinator(appContext, licenseManager, rtdbRepo, provisioner)
+
     @Volatile private var currentAuthUid: String? = initialUserId?.takeIf { it.isNotBlank() }
     @Volatile private var didInitialCloudBackfill = false
 
@@ -115,7 +155,10 @@ class MainViewModel(
 
     private val _uiState = MutableStateFlow(
         MainUiState(
-            consoleLogs = EngineRuntimeController.logs.value
+            consoleLogs = EngineRuntimeController.logs.value,
+            isRtdbConnected = rtdbRepo.isConnected(),
+            isTgBotRunning = EngineRuntimeController.tgBotRunning.value,
+            tgFailoverStatus = EngineRuntimeController.tgFailoverStatus.value
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -133,11 +176,21 @@ class MainViewModel(
             }
         }
         viewModelScope.launch {
+            EngineRuntimeController.tgBotRunning.collect { running ->
+                _uiState.update { it.copy(isTgBotRunning = running) }
+            }
+        }
+        viewModelScope.launch {
+            EngineRuntimeController.tgFailoverStatus.collect { status ->
+                _uiState.update { it.copy(tgFailoverStatus = status) }
+            }
+        }
+        viewModelScope.launch {
             EngineRuntimeController.snapshot.collect { snap ->
                 _uiState.update { state ->
                     val shouldSyncLabel = snap.isRunning ||
                         (state.wizardStage == TermuxWizardStage.NONE &&
-                            !state.sandboxConfig.maintenanceEnabled &&
+                            !state.adminPolicy.maintenanceEnabled &&
                             state.sandboxLabel != "Locked")
                     state.copy(
                         hostStatus = snap.hostStatus,
@@ -166,7 +219,9 @@ class MainViewModel(
 
     private fun bootstrapWorkspaceAndState() {
         viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
             val deviceId = licenseManager.getCurrentDeviceId()
+            val shieldId = LicenseManager.computeShieldId(deviceId)
             val report = provisioner.provisionWorkspace()
             val modules = provisioner.listVaultModules()
             val accounts = dataRepo.loadAccounts()
@@ -174,35 +229,61 @@ class MainViewModel(
             val glory = dataRepo.loadGlorySnapshot()
 
             if (currentAuthUid != null) {
-                val cloudConfig = firestoreRepo.fetchUserConfig().getOrNull()
-                if (cloudConfig != null) {
-                    prefs.saveSandboxConfig(cloudConfig)
+                firestoreRepo.fetchUserConfig().getOrNull()?.let { prefs.saveSandboxConfig(it) }
+            }
+
+            val localPolicy = prefs.adminPolicyFlow.first()
+            val remotePolicy = rtdbRepo.fetchAdminPolicy()
+            val activePolicy = if (remotePolicy != null && remotePolicy.updatedAtMs >= localPolicy.updatedAtMs) {
+                prefs.saveAdminPolicy(remotePolicy)
+                remotePolicy
+            } else {
+                localPolicy
+            }
+
+            val savedKey = prefs.activeLicenseKeyFlow.first()
+            var restoredLicense: LicenseKeySummary? = null
+            if (!savedKey.isNullOrBlank()) {
+                when (val result = licenseManager.checkExistingActiveKey(savedKey)) {
+                    is LicenseValidationResult.Valid -> restoredLicense = result.key
+                    is LicenseValidationResult.Invalid -> prefs.setActiveLicenseKey(null)
                 }
             }
 
-            _uiState.update {
-                it.copy(
+            val elapsed = System.currentTimeMillis() - startedAt
+            if (elapsed < 900L) delay(900L - elapsed)
+
+            _uiState.update { state ->
+                val updated = state.copy(
                     currentDeviceId = deviceId,
+                    deviceShieldId = shieldId,
+                    activeLicense = restoredLicense,
+                    adminPolicy = activePolicy,
                     workspaceReport = report,
                     vaultModules = modules,
+                    requirements = report.requirements,
                     loadedAccounts = accounts,
                     clanHistory = clans,
                     glorySnapshot = glory,
-                    sandboxLabel = if (report.missingFiles.isEmpty()) "Ready" else "Partial"
+                    isRtdbConnected = rtdbRepo.isConnected(),
+                    sandboxLabel = if (activePolicy.maintenanceEnabled) "Maintenance"
+                    else if (report.missingFiles.isEmpty()) "Ready" else "Partial"
                 )
+                updated.copy(entryStage = resolveRequiredStage(updated))
             }
 
-            // Pre-warm automatic proxy route so it stays connected automatically
+            if (activePolicy.telegramBotRunning && activePolicy.decodedBotToken().isNotBlank()) {
+                startTelegramLoopInternal(shieldId)
+            }
+            coordinator.reportDevicePresence(deviceId, shieldId, restoredLicense)
+
             val cfg = prefs.sandboxConfigFlow.first()
             val vaultProxies = com.example.engine.VaultScriptRuntime.parseVaultOverrides(provisioner).customProxies
             val prewarmedProxy = proxyManager.resolveWorkingProxy(cfg.proxyMode, cfg.customProxy, vaultProxies)
             EngineRuntimeController.updateProxyLabel(prewarmedProxy.displayEndpoint)
 
             if (report.missingFiles.isNotEmpty()) {
-                appendLog(
-                    "⚠️ Auto-setup notice: missing ${report.missingFiles.joinToString()}",
-                    LogSeverity.WARNING
-                )
+                appendLog("⚠️ Auto-setup notice: missing ${report.missingFiles.joinToString()}", LogSeverity.WARNING)
             }
         }
 
@@ -213,33 +294,97 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
+            prefs.adminPolicyFlow.collect { policy ->
+                _uiState.update { state ->
+                    val next = state.copy(adminPolicy = policy)
+                    val targetStage = if (state.entryStage == AppEntryStage.SPLASH) AppEntryStage.SPLASH
+                    else resolveRequiredStage(next)
+                    next.copy(entryStage = targetStage)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            rtdbRepo.observeAdminPolicy()
+                .catch { e -> if (e is CancellationException) throw e }
+                .collect { remote ->
+                    if (remote == null) return@collect
+                    prefs.saveAdminPolicy(remote)
+                    if (remote.maintenanceEnabled && !_uiState.value.isAdminSession) {
+                        EngineRuntimeController.stopAutomation(
+                            context = appContext,
+                            status = HostRuntimeStatus.STOPPED,
+                            label = "Maintenance",
+                            logMessage = "🛠️ Server Maintenance Mode activated by Admin.",
+                            logSeverity = LogSeverity.WARNING
+                        )
+                    }
+                    if (remote.telegramBotRunning && remote.decodedBotToken().isNotBlank()) {
+                        val shieldId = _uiState.value.deviceShieldId
+                        if (shieldId.isNotBlank()) startTelegramLoopInternal(shieldId)
+                    } else if (!remote.telegramBotRunning && EngineRuntimeController.isTelegramBotRunning()) {
+                        EngineRuntimeController.stopTelegramBotLoop(appContext)
+                    }
+                }
+        }
+
+        viewModelScope.launch {
+            rtdbRepo.observeDevicePresence()
+                .catch { e -> if (e is CancellationException) throw e }
+                .collect { devices -> _uiState.update { it.copy(liveDevices = devices) } }
+        }
+
+        viewModelScope.launch {
+            rtdbRepo.observeBlockedDevices()
+                .catch { e -> if (e is CancellationException) throw e }
+                .collect { blocked ->
+                    _uiState.update { state ->
+                        val next = state.copy(blockedDevices = blocked)
+                        val stage = if (state.entryStage == AppEntryStage.SPLASH) AppEntryStage.SPLASH
+                        else resolveRequiredStage(next)
+                        next.copy(entryStage = stage)
+                    }
+                    if (_uiState.value.isDeviceBlocked && !_uiState.value.isAdminSession && EngineRuntimeController.isRunning()) {
+                        EngineRuntimeController.stopAutomation(
+                            context = appContext,
+                            status = HostRuntimeStatus.STOPPED,
+                            label = "Blocked",
+                            logMessage = "🚫 Device Shield blocked by Admin.",
+                            logSeverity = LogSeverity.ERROR
+                        )
+                    }
+                }
+        }
+
+        viewModelScope.launch {
+            rtdbRepo.observeTamperAlerts()
+                .catch { e -> if (e is CancellationException) throw e }
+                .collect { alerts -> _uiState.update { it.copy(tamperAlerts = alerts) } }
+        }
+
+        observeVaultAndLicenses()
+    }
+
+    private fun observeVaultAndLicenses() {
+        viewModelScope.launch {
             licenseManager.observeCloudLicenses()
                 .catch { e ->
                     if (e is CancellationException) throw e
                     val fsEx = generateSequence<Throwable>(e) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
-                    val reason = fsEx?.message ?: e.localizedMessage ?: "Cloud sync unavailable"
                     if (currentAuthUid != null) {
-                        appendLog("⚠️ Firebase license sync warning: $reason", LogSeverity.WARNING)
+                        appendLog("⚠️ Firebase license sync warning: ${fsEx?.message ?: e.localizedMessage}", LogSeverity.WARNING)
                     }
                 }
                 .collect { cloudKeys ->
-                    val activeUid = currentAuthUid
-                    if (activeUid == null) {
-                        return@collect
-                    }
-                    if (cloudKeys.isNotEmpty()) {
-                        licenseManager.cacheCloudKeysLocally(cloudKeys)
-                    }
+                    val activeUid = currentAuthUid ?: return@collect
+                    if (cloudKeys.isNotEmpty()) licenseManager.cacheCloudKeysLocally(cloudKeys)
                     if (!didInitialCloudBackfill) {
                         didInitialCloudBackfill = true
                         val backfilled = licenseManager.syncLocalKeysToCloud(cloudKeys)
                         if (backfilled > 0) {
-                            appendLog(
-                                "☁ Synced $backfilled local license key(s) to Firebase Cloud ($activeUid).",
-                                LogSeverity.SUCCESS
-                            )
+                            appendLog("☁ Synced $backfilled key(s) to Firebase ($activeUid).", LogSeverity.SUCCESS)
                         }
                     }
                 }
@@ -247,19 +392,33 @@ class MainViewModel(
 
         viewModelScope.launch {
             firestoreRepo.observeVaultModules()
-                .catch { e ->
-                    if (e is CancellationException) throw e
-                    if (currentAuthUid != null) {
-                        appendLog("⚠️ Cloud vault sync notice: ${e.localizedMessage ?: "Retry pending"}", LogSeverity.WARNING)
-                    }
-                }
+                .catch { e -> if (e is CancellationException) throw e }
                 .collect { cloudUpdates ->
-                    if (currentAuthUid == null || cloudUpdates.isEmpty()) {
-                        return@collect
-                    }
+                    if (currentAuthUid == null || cloudUpdates.isEmpty()) return@collect
                     val applied = provisioner.applyCloudVaultUpdates(cloudUpdates)
                     if (applied > 0) {
-                        refreshVaultAfterAdminChange("☁ Online vault update synced ($applied file(s) • requirements auto-verified)")
+                        refreshVaultAfterAdminChange("☁ Online vault update synced ($applied file(s))")
+                    }
+                }
+        }
+
+        viewModelScope.launch {
+            licenseManager.observeRealtimeLicenses()
+                ?.catch { e -> if (e is CancellationException) throw e }
+                ?.collect { rtdbKeys ->
+                    if (rtdbKeys.isNotEmpty()) licenseManager.cacheCloudKeysLocally(rtdbKeys)
+                }
+        }
+
+        viewModelScope.launch {
+            rtdbRepo.observeVaultModules()
+                .catch { e -> if (e is CancellationException) throw e }
+                .collect { rtdbUpdates ->
+                    if (rtdbUpdates.isNotEmpty()) {
+                        val applied = provisioner.applyCloudVaultUpdates(rtdbUpdates)
+                        if (applied > 0) {
+                            refreshVaultAfterAdminChange("☁ Live RTDB vault update synced ($applied file(s) • encrypted)")
+                        }
                     }
                 }
         }
@@ -278,20 +437,27 @@ class MainViewModel(
                 }
             }
         }
+    }
 
-        viewModelScope.launch {
-            val savedKey = prefs.activeLicenseKeyFlow.first()
-            if (!savedKey.isNullOrBlank()) {
-                when (val result = licenseManager.checkExistingActiveKey(savedKey)) {
-                    is LicenseValidationResult.Valid -> {
-                        _uiState.update { it.copy(activeLicense = result.key) }
-                    }
-                    is LicenseValidationResult.Invalid -> {
-                        prefs.setActiveLicenseKey(null)
-                    }
-                }
-            }
+    private fun resolveRequiredStage(state: MainUiState): AppEntryStage {
+        if (state.isAdminSession) return AppEntryStage.CONSOLE
+        if (state.isDeviceBlocked || state.adminPolicy.maintenanceEnabled || state.isForceUpdateBlocked) {
+            return AppEntryStage.VIP_GATE
         }
+        if (state.adminPolicy.vipOnlyMode && !state.isLicenseActive) {
+            return AppEntryStage.VIP_GATE
+        }
+        return AppEntryStage.CONSOLE
+    }
+
+    private fun startTelegramLoopInternal(shieldId: String) {
+        EngineRuntimeController.startTelegramBotLoop(
+            context = appContext,
+            shieldId = shieldId,
+            botEngine = coordinator.telegramBotEngine,
+            policyProvider = { _uiState.value.adminPolicy },
+            onPolicyMutated = { mutated -> saveAdminPolicyInternal(mutated) }
+        )
     }
 
     fun updateCloudAuthUser(uid: String?) {
@@ -301,10 +467,7 @@ class MainViewModel(
         didInitialCloudBackfill = false
         if (normalized != null) {
             viewModelScope.launch {
-                val cloudConfig = firestoreRepo.fetchUserConfig().getOrNull()
-                if (cloudConfig != null) {
-                    prefs.saveSandboxConfig(cloudConfig)
-                }
+                firestoreRepo.fetchUserConfig().getOrNull()?.let { prefs.saveSandboxConfig(it) }
             }
         }
     }
@@ -335,14 +498,134 @@ class MainViewModel(
             )
         }
         prefs.setActiveLicenseKey(null)
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val next = state.copy(
                 activeLicense = null,
                 wizardStage = TermuxWizardStage.NONE,
                 wizardOptions = emptyList(),
-                hostStatus = if (wasRunning) HostRuntimeStatus.STOPPED else it.hostStatus,
+                hostStatus = if (wasRunning) HostRuntimeStatus.STOPPED else state.hostStatus,
                 sandboxLabel = if (wasRunning) "Locked" else "Ready"
             )
+            next.copy(entryStage = if (state.entryStage == AppEntryStage.SPLASH) AppEntryStage.SPLASH else resolveRequiredStage(next))
+        }
+    }
+
+    fun onVipGateActivateInput(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(licenseError = "Enter your VIP License Key or Admin Key.") }
+            return
+        }
+        // Admin secret key entered directly inside VIP Key gate logs straight into Admin Control Center
+        if (licenseManager.isValidAdminAuthorization(trimmed)) {
+            _uiState.update {
+                it.copy(
+                    isAdminSession = true,
+                    entryStage = AppEntryStage.CONSOLE,
+                    showAdminPanelDialog = true,
+                    licenseError = null,
+                    adminGateError = null
+                )
+            }
+            appendLog("👑 Owner Admin signed in via VIP Gate -> Control Center.", LogSeverity.SUCCESS)
+            return
+        }
+
+        val state = _uiState.value
+        if (state.isDeviceBlocked) {
+            _uiState.update { it.copy(licenseError = "Device Shield ${state.deviceShieldId} is blocked by Admin.") }
+            return
+        }
+        if (state.adminPolicy.maintenanceEnabled) {
+            _uiState.update { it.copy(licenseError = state.adminPolicy.maintenanceMessage) }
+            return
+        }
+        if (state.isForceUpdateBlocked) {
+            _uiState.update { it.copy(licenseError = "Update required: versionCode ${state.adminPolicy.minVersionCode}+") }
+            return
+        }
+
+        viewModelScope.launch {
+            val blockedSet = state.blockedDevices.map { it.shieldId.uppercase() }.toSet()
+            when (val result = licenseManager.verifyAndActivateKey(trimmed, blockedShieldIds = blockedSet)) {
+                is LicenseValidationResult.Valid -> {
+                    _uiState.update {
+                        it.copy(
+                            activeLicense = result.key,
+                            entryStage = AppEntryStage.CONSOLE,
+                            showLicenseDialog = false,
+                            licenseError = null,
+                            pendingStartAfterUnlock = false
+                        )
+                    }
+                    coordinator.reportDevicePresence(state.currentDeviceId, state.deviceShieldId, result.key)
+                    val rem = LicenseManager.formatCountdown(result.key.remainingMs(System.currentTimeMillis()))
+                    FirebaseManager.logEvent(appContext, "license_verified", mapOf("devices" to "${result.key.boundDevices.size}/${result.key.maxDevices}"))
+                    appendLog("🔑 VIP Key activated (${result.key.boundDevices.size}/${result.key.maxDevices} dev • $rem left)", LogSeverity.SUCCESS)
+                }
+                is LicenseValidationResult.Invalid -> {
+                    _uiState.update { it.copy(licenseError = result.reason) }
+                }
+            }
+        }
+    }
+
+    fun continueFreeToConsole() {
+        val state = _uiState.value
+        if (!state.adminPolicy.vipOnlyMode && !state.adminPolicy.maintenanceEnabled && !state.isDeviceBlocked && !state.isForceUpdateBlocked) {
+            _uiState.update { it.copy(entryStage = AppEntryStage.CONSOLE, licenseError = null) }
+            viewModelScope.launch {
+                coordinator.reportDevicePresence(state.currentDeviceId, state.deviceShieldId, state.activeLicense)
+            }
+        }
+    }
+
+    fun syncCloudStatus() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingStatus = true, licenseError = null) }
+            val remote = rtdbRepo.fetchAdminPolicy()
+            if (remote != null) {
+                prefs.saveAdminPolicy(remote)
+            }
+            val savedKey = prefs.activeLicenseKeyFlow.first()
+            if (!savedKey.isNullOrBlank()) {
+                when (val res = licenseManager.checkExistingActiveKey(savedKey)) {
+                    is LicenseValidationResult.Valid -> _uiState.update { it.copy(activeLicense = res.key) }
+                    is LicenseValidationResult.Invalid -> {
+                        prefs.setActiveLicenseKey(null)
+                        _uiState.update { it.copy(activeLicense = null) }
+                    }
+                }
+            }
+            val state = _uiState.value
+            coordinator.reportDevicePresence(state.currentDeviceId, state.deviceShieldId, state.activeLicense)
+            _uiState.update { cur ->
+                cur.copy(
+                    isSyncingStatus = false,
+                    isRtdbConnected = rtdbRepo.isConnected(),
+                    entryStage = resolveRequiredStage(cur)
+                )
+            }
+        }
+    }
+
+    fun signOutAdmin() {
+        _uiState.update { state ->
+            val next = state.copy(
+                isAdminSession = false,
+                showAdminPanelDialog = false,
+                adminFileStatusMessage = null
+            )
+            next.copy(entryStage = resolveRequiredStage(next))
+        }
+        appendLog("🔒 Signed out from Admin session.", LogSeverity.INFO)
+    }
+
+    fun openAdminCenterDirectly() {
+        if (_uiState.value.isAdminSession) {
+            _uiState.update { it.copy(showAdminPanelDialog = true) }
+        } else {
+            openAdminGate()
         }
     }
 
@@ -358,12 +641,26 @@ class MainViewModel(
         handleWizardResponse(optionValue)
     }
 
+    fun executeQuickMacro(macroCommand: String) {
+        if (_uiState.value.adminPolicy.terminalInputLock && !_uiState.value.isAdminSession) {
+            appendLog("🔒 Terminal input is locked by Admin.", LogSeverity.WARNING)
+            return
+        }
+        _uiState.update { it.copy(commandInput = macroCommand) }
+        submitCommand()
+    }
+
     fun submitCommand() {
-        val cmd = _uiState.value.commandInput
+        val state = _uiState.value
+        if (state.adminPolicy.terminalInputLock && !state.isAdminSession) {
+            appendLog("🔒 Terminal input is locked by Admin.", LogSeverity.WARNING)
+            return
+        }
+        val cmd = state.commandInput
         if (cmd.isBlank()) return
         _uiState.update { it.copy(commandInput = "") }
 
-        if (_uiState.value.wizardStage != TermuxWizardStage.NONE) {
+        if (state.wizardStage != TermuxWizardStage.NONE) {
             handleWizardResponse(cmd.trim())
             return
         }
@@ -372,7 +669,7 @@ class MainViewModel(
             commandProcessor.execute(
                 rawCommand = cmd,
                 config = _uiState.value.sandboxConfig,
-                isUnlocked = _uiState.value.isLicenseActive,
+                isUnlocked = _uiState.value.effectiveUnlocked,
                 onLog = { line, sev -> appendLog(line, sev) },
                 onStartRequested = { target -> onStartClickedInternal(target) },
                 onRunStandaloneScript = { fileName -> runCliModule(fileName) },
@@ -390,28 +687,30 @@ class MainViewModel(
 
     private fun onStartClickedInternal(targetScript: String?) {
         val state = _uiState.value
-        if (state.sandboxConfig.maintenanceEnabled) {
-            EngineRuntimeController.stopAutomation(
-                context = appContext,
-                status = HostRuntimeStatus.STOPPED,
-                label = "Maintenance",
-                logMessage = "🛠️ Maintenance Mode active — check Telegram channel for updates.",
-                logSeverity = LogSeverity.WARNING
-            )
-            _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
-            return
-        }
-        if (!state.isLicenseActive) {
-            wizardTargetScript = targetScript
-            _uiState.update {
-                it.copy(
-                    showLicenseDialog = true,
-                    licenseError = null,
-                    pendingStartAfterUnlock = true
+        if (!state.isAdminSession) {
+            if (state.adminPolicy.maintenanceEnabled) {
+                EngineRuntimeController.stopAutomation(
+                    context = appContext,
+                    status = HostRuntimeStatus.STOPPED,
+                    label = "Maintenance",
+                    logMessage = "🛠️ Maintenance Mode active — check Telegram channel for updates.",
+                    logSeverity = LogSeverity.WARNING
                 )
+                _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
+                return
             }
-            appendLog("🔒 License verification required before START.", LogSeverity.WARNING)
-            return
+            if (state.adminPolicy.pauseRuntimeLaunches) {
+                appendLog("⏸ Launches are paused temporarily by Admin.", LogSeverity.WARNING)
+                return
+            }
+            if (state.adminPolicy.vipOnlyMode && !state.isLicenseActive) {
+                wizardTargetScript = targetScript
+                _uiState.update {
+                    it.copy(showLicenseDialog = true, licenseError = null, pendingStartAfterUnlock = true)
+                }
+                appendLog("🔒 License verification required before START.", LogSeverity.WARNING)
+                return
+            }
         }
         if (EngineRuntimeController.isRunning()) {
             appendLog("⚡ Engine already running (${state.activeSquads.size} active squads).", LogSeverity.ACCENT)
@@ -423,48 +722,34 @@ class MainViewModel(
 
     fun onStopClicked() {
         wizardTargetScript = null
-        _uiState.update {
-            it.copy(
-                wizardStage = TermuxWizardStage.NONE,
-                wizardOptions = emptyList()
-            )
-        }
-        EngineRuntimeController.stopAutomation(
-            context = appContext,
-            status = HostRuntimeStatus.STOPPED,
-            label = "Stopped"
-        )
+        _uiState.update { it.copy(wizardStage = TermuxWizardStage.NONE, wizardOptions = emptyList()) }
+        EngineRuntimeController.stopAutomation(appContext, HostRuntimeStatus.STOPPED, "Stopped")
     }
 
     fun onRestartClicked() {
         val state = _uiState.value
-        if (state.sandboxConfig.maintenanceEnabled) {
-            EngineRuntimeController.stopAutomation(
-                context = appContext,
-                status = HostRuntimeStatus.STOPPED,
-                label = "Maintenance",
-                logMessage = "🛠️ Maintenance Mode active — check Telegram channel for updates.",
-                logSeverity = LogSeverity.WARNING
-            )
-            _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
-            return
-        }
-        if (!state.isLicenseActive) {
-            _uiState.update {
-                it.copy(
-                    showLicenseDialog = true,
-                    licenseError = null,
-                    pendingStartAfterUnlock = true
-                )
+        if (!state.isAdminSession) {
+            if (state.adminPolicy.maintenanceEnabled) {
+                _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
+                return
             }
-            appendLog("🔒 License verification required before RESTART.", LogSeverity.WARNING)
-            return
+            if (state.adminPolicy.pauseRuntimeLaunches) {
+                appendLog("⏸ Launches paused by Admin.", LogSeverity.WARNING)
+                return
+            }
+            if (state.adminPolicy.vipOnlyMode && !state.isLicenseActive) {
+                _uiState.update {
+                    it.copy(showLicenseDialog = true, licenseError = null, pendingStartAfterUnlock = true)
+                }
+                appendLog("🔒 License verification required before RESTART.", LogSeverity.WARNING)
+                return
+            }
         }
         EngineRuntimeController.stopAutomation(
             context = appContext,
             status = HostRuntimeStatus.READY,
             label = "Setup",
-            logMessage = "↻ Restarting SR TermHost background engine...",
+            logMessage = "↻ Restarting SR GAMER OWNER background engine...",
             logSeverity = LogSeverity.ACCENT
         )
         beginInteractiveTermuxWizard()
@@ -497,41 +782,21 @@ class MainViewModel(
         appendLog("▸ $input", LogSeverity.COMMAND)
 
         when (stage) {
-            TermuxWizardStage.LAUNCH_MODE -> {
-                when (input.trim()) {
-                    "1" -> {
-                        wizardCount = 4
-                        wizardExistingOnly = false
-                        showRegionPrompt()
-                    }
-                    "2" -> {
-                        wizardCount = 8
-                        wizardExistingOnly = false
-                        showRegionPrompt()
-                    }
-                    "3" -> {
-                        wizardCount = _uiState.value.loadedAccounts.size.coerceAtLeast(8).coerceAtMost(25)
-                        wizardExistingOnly = true
-                        wizardRegion = _uiState.value.sandboxConfig.region
-                        showGuildPrompt()
-                    }
-                    else -> {
-                        appendLog("▲ Invalid choice! Enter 1, 2, or 3.", LogSeverity.WARNING)
-                    }
+            TermuxWizardStage.LAUNCH_MODE -> when (input.trim()) {
+                "1" -> { wizardCount = 4; wizardExistingOnly = false; showRegionPrompt() }
+                "2" -> { wizardCount = 8; wizardExistingOnly = false; showRegionPrompt() }
+                "3" -> {
+                    wizardCount = _uiState.value.loadedAccounts.size.coerceAtLeast(8).coerceAtMost(25)
+                    wizardExistingOnly = true
+                    wizardRegion = _uiState.value.sandboxConfig.region
+                    showGuildPrompt()
                 }
+                else -> appendLog("▲ Invalid choice! Enter 1, 2, or 3.", LogSeverity.WARNING)
             }
-            TermuxWizardStage.SERVER_REGION -> {
-                when (input.trim()) {
-                    "1", "BD", "bd" -> {
-                        wizardRegion = "BD"
-                        showGuildPrompt()
-                    }
-                    "2", "IND", "ind", "IN", "in" -> {
-                        wizardRegion = "IND"
-                        showGuildPrompt()
-                    }
-                    else -> appendLog("▲ Please enter 1 (BD) or 2 (IND).", LogSeverity.WARNING)
-                }
+            TermuxWizardStage.SERVER_REGION -> when (input.trim()) {
+                "1", "BD", "bd" -> { wizardRegion = "BD"; showGuildPrompt() }
+                "2", "IND", "ind", "IN", "in" -> { wizardRegion = "IND"; showGuildPrompt() }
+                else -> appendLog("▲ Please enter 1 (BD) or 2 (IND).", LogSeverity.WARNING)
             }
             TermuxWizardStage.GUILD_ID -> {
                 val cleaned = input.trim()
@@ -542,32 +807,18 @@ class MainViewModel(
                     appendLog("▲ Guild ID must contain numbers only (or 0 to skip).", LogSeverity.WARNING)
                 }
             }
-            TermuxWizardStage.PROXY_MODE -> {
-                when (input.trim()) {
-                    "1", "AUTO", "auto" -> {
-                        wizardProxyMode = "AUTO"
-                        finishWizardAndRun()
+            TermuxWizardStage.PROXY_MODE -> when (input.trim()) {
+                "1", "AUTO", "auto" -> { wizardProxyMode = "AUTO"; finishWizardAndRun() }
+                "2", "DIRECT", "direct" -> { wizardProxyMode = "DIRECT"; finishWizardAndRun() }
+                else -> if (proxyManager.parseCustomProxy(input) != null) {
+                    wizardProxyMode = "CUSTOM"
+                    viewModelScope.launch {
+                        val updated = _uiState.value.sandboxConfig.copy(proxyMode = "CUSTOM", customProxy = input.trim())
+                        prefs.saveSandboxConfig(updated)
+                        finishWizardAndRun(customProxyOverride = input.trim())
                     }
-                    "2", "DIRECT", "direct" -> {
-                        wizardProxyMode = "DIRECT"
-                        finishWizardAndRun()
-                    }
-                    else -> {
-                        // Allow entering host:port directly as custom proxy
-                        if (proxyManager.parseCustomProxy(input) != null) {
-                            wizardProxyMode = "CUSTOM"
-                            viewModelScope.launch {
-                                val updated = _uiState.value.sandboxConfig.copy(
-                                    proxyMode = "CUSTOM",
-                                    customProxy = input.trim()
-                                )
-                                prefs.saveSandboxConfig(updated)
-                                finishWizardAndRun(customProxyOverride = input.trim())
-                            }
-                        } else {
-                            appendLog("▲ Choose 1 (Auto Proxy), 2 (Direct), or type host:port.", LogSeverity.WARNING)
-                        }
-                    }
+                } else {
+                    appendLog("▲ Choose 1 (Auto Proxy), 2 (Direct), or type host:port.", LogSeverity.WARNING)
                 }
             }
             TermuxWizardStage.NONE -> Unit
@@ -580,14 +831,10 @@ class MainViewModel(
         appendLog("┃ ◆ 2  India        ▸ IND Server                 ┃", LogSeverity.INFO)
         appendLog("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛", LogSeverity.ACCENT)
         appendLog("┌─[SR24]─▸ Choose Server (1 / 2) :", LogSeverity.COMMAND)
-
         _uiState.update {
             it.copy(
                 wizardStage = TermuxWizardStage.SERVER_REGION,
-                wizardOptions = listOf(
-                    WizardQuickOption("1", "1 • BD Server"),
-                    WizardQuickOption("2", "2 • IND Server")
-                )
+                wizardOptions = listOf(WizardQuickOption("1", "1 • BD Server"), WizardQuickOption("2", "2 • IND Server"))
             )
         }
     }
@@ -598,14 +845,10 @@ class MainViewModel(
         appendLog("┃ Enter numeric Guild ID or enter 0 to skip.     ┃", LogSeverity.INFO)
         appendLog("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛", LogSeverity.ACCENT)
         appendLog("┌─[SR24]─▸ Guild ID (0 to skip) :", LogSeverity.COMMAND)
-
         _uiState.update {
             it.copy(
                 wizardStage = TermuxWizardStage.GUILD_ID,
-                wizardOptions = listOf(
-                    WizardQuickOption(defaultGuild, "Join $defaultGuild"),
-                    WizardQuickOption("0", "0 • Skip")
-                )
+                wizardOptions = listOf(WizardQuickOption(defaultGuild, "Join $defaultGuild"), WizardQuickOption("0", "0 • Skip"))
             )
         }
     }
@@ -615,35 +858,19 @@ class MainViewModel(
         appendLog("┏━━ 04 · PROXY ROUTING ━━━━━━━━━━━━━━━━━━━━━━━━━━┓", LogSeverity.ACCENT)
         appendLog("┃ ◆ 1  Auto Proxy Pool + Direct Failover (Fast)  ┃", LogSeverity.SUCCESS)
         appendLog("┃ ◆ 2  Direct Connection                         ┃", LogSeverity.INFO)
-        if (custom.isNotBlank()) {
-            appendLog("┃ ◆ Type $custom for Saved Custom Proxy          ┃", LogSeverity.WARNING)
-        }
+        if (custom.isNotBlank()) appendLog("┃ ◆ Type $custom for Saved Custom Proxy          ┃", LogSeverity.WARNING)
         appendLog("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛", LogSeverity.ACCENT)
         appendLog("┌─[SR24]─▸ Proxy Mode (1 / 2 or host:port) :", LogSeverity.COMMAND)
-
         val options = buildList {
             add(WizardQuickOption("1", "1 • Auto Proxy"))
-            if (custom.isNotBlank()) {
-                add(WizardQuickOption(custom, "Custom ($custom)"))
-            }
+            if (custom.isNotBlank()) add(WizardQuickOption(custom, "Custom ($custom)"))
             add(WizardQuickOption("2", "2 • Direct"))
         }
-
-        _uiState.update {
-            it.copy(
-                wizardStage = TermuxWizardStage.PROXY_MODE,
-                wizardOptions = options
-            )
-        }
+        _uiState.update { it.copy(wizardStage = TermuxWizardStage.PROXY_MODE, wizardOptions = options) }
     }
 
     private fun finishWizardAndRun(customProxyOverride: String? = null) {
-        _uiState.update {
-            it.copy(
-                wizardStage = TermuxWizardStage.NONE,
-                wizardOptions = emptyList()
-            )
-        }
+        _uiState.update { it.copy(wizardStage = TermuxWizardStage.NONE, wizardOptions = emptyList()) }
         val cfg = _uiState.value.sandboxConfig
         val resolvedCustom = customProxyOverride ?: cfg.customProxy
         viewModelScope.launch {
@@ -655,43 +882,21 @@ class MainViewModel(
                 customProxy = resolvedCustom
             )
             prefs.saveSandboxConfig(updatedCfg)
-            if (currentAuthUid != null) {
-                firestoreRepo.saveUserConfig(updatedCfg)
-            }
+            if (currentAuthUid != null) firestoreRepo.saveUserConfig(updatedCfg)
         }
-        launchBotExecution(
-            region = wizardRegion,
-            botCount = wizardCount,
-            guildId = wizardGuildId,
-            existingOnly = wizardExistingOnly,
-            proxyMode = wizardProxyMode,
-            customProxy = resolvedCustom,
-            autoFallback = cfg.autoFallback,
-            targetScriptName = wizardTargetScript
-        )
+        launchBotExecution(wizardRegion, wizardCount, wizardGuildId, wizardExistingOnly, wizardProxyMode, resolvedCustom, cfg.autoFallback, wizardTargetScript)
         wizardTargetScript = null
     }
 
     private fun clearConsole() {
         EngineRuntimeController.clearLogs()
-        _uiState.update {
-            it.copy(
-                wizardStage = TermuxWizardStage.NONE,
-                wizardOptions = emptyList()
-            )
-        }
+        _uiState.update { it.copy(wizardStage = TermuxWizardStage.NONE, wizardOptions = emptyList()) }
     }
 
     private fun runCliModule(fileName: String) {
         val state = _uiState.value
-        if (!state.isLicenseActive) {
-            _uiState.update {
-                it.copy(
-                    showLicenseDialog = true,
-                    licenseError = null,
-                    pendingStartAfterUnlock = false
-                )
-            }
+        if (!state.effectiveUnlocked) {
+            _uiState.update { it.copy(showLicenseDialog = true, licenseError = null, pendingStartAfterUnlock = false) }
             appendLog("🔒 License verification required before running $fileName.", LogSeverity.WARNING)
             return
         }
@@ -708,59 +913,38 @@ class MainViewModel(
         autoFallback: Boolean,
         targetScriptName: String? = null
     ) {
-        EngineRuntimeController.startAutomation(
-            context = appContext,
-            region = region,
-            botCount = botCount,
-            guildId = guildId,
-            existingOnly = existingOnly,
-            proxyMode = proxyMode,
-            customProxy = customProxy,
-            autoFallback = autoFallback,
-            targetScriptName = targetScriptName
-        )
+        FirebaseManager.logEvent(appContext, "engine_started", mapOf("region" to region, "bot_count" to botCount.toString(), "proxy_mode" to proxyMode))
+        EngineRuntimeController.startAutomation(appContext, region, botCount, guildId, existingOnly, proxyMode, customProxy, autoFallback, targetScriptName)
     }
 
     fun openLicenseDialog() {
-        _uiState.update {
-            it.copy(
-                showLicenseDialog = true,
-                licenseError = null,
-                pendingStartAfterUnlock = false
-            )
-        }
+        _uiState.update { it.copy(showLicenseDialog = true, licenseError = null, pendingStartAfterUnlock = false) }
     }
 
     fun dismissLicenseDialog() {
-        _uiState.update {
-            it.copy(
-                showLicenseDialog = false,
-                licenseError = null,
-                pendingStartAfterUnlock = false
-            )
-        }
+        _uiState.update { it.copy(showLicenseDialog = false, licenseError = null, pendingStartAfterUnlock = false) }
     }
 
     fun verifyLicenseKey(rawKey: String, startOnSuccess: Boolean = _uiState.value.pendingStartAfterUnlock) {
         viewModelScope.launch {
-            when (val result = licenseManager.verifyAndActivateKey(rawKey)) {
+            val state = _uiState.value
+            val blockedSet = state.blockedDevices.map { it.shieldId.uppercase() }.toSet()
+            when (val result = licenseManager.verifyAndActivateKey(rawKey, blockedShieldIds = blockedSet)) {
                 is LicenseValidationResult.Valid -> {
                     _uiState.update {
                         it.copy(
                             activeLicense = result.key,
+                            entryStage = AppEntryStage.CONSOLE,
                             showLicenseDialog = false,
                             licenseError = null,
                             pendingStartAfterUnlock = false
                         )
                     }
+                    coordinator.reportDevicePresence(state.currentDeviceId, state.deviceShieldId, result.key)
                     val rem = LicenseManager.formatCountdown(result.key.remainingMs(System.currentTimeMillis()))
-                    appendLog(
-                        "🔑 License verified (${result.key.boundDevices.size}/${result.key.maxDevices} devices • $rem remaining)",
-                        LogSeverity.SUCCESS
-                    )
-                    if (startOnSuccess) {
-                        beginInteractiveTermuxWizard()
-                    }
+                    FirebaseManager.logEvent(appContext, "license_verified", mapOf("devices" to "${result.key.boundDevices.size}/${result.key.maxDevices}"))
+                    appendLog("🔑 License verified (${result.key.boundDevices.size}/${result.key.maxDevices} dev • $rem left)", LogSeverity.SUCCESS)
+                    if (startOnSuccess) beginInteractiveTermuxWizard()
                 }
                 is LicenseValidationResult.Invalid -> {
                     _uiState.update { it.copy(licenseError = result.reason) }
@@ -772,55 +956,34 @@ class MainViewModel(
 
     fun lockActiveSession() {
         viewModelScope.launch {
-            EngineRuntimeController.stopAutomation(
-                context = appContext,
-                status = HostRuntimeStatus.READY,
-                label = "Ready",
-                logMessage = "🔒 Session locked. Key preserved until Admin deletes or resets it.",
-                logSeverity = LogSeverity.WARNING
-            )
+            EngineRuntimeController.stopAutomation(appContext, HostRuntimeStatus.READY, "Ready", "🔒 Session locked. Key preserved until Admin deletes or resets it.", LogSeverity.WARNING)
             licenseManager.deactivateSession()
-            _uiState.update {
-                it.copy(
+            _uiState.update { state ->
+                val next = state.copy(
                     activeLicense = null,
                     wizardStage = TermuxWizardStage.NONE,
                     wizardOptions = emptyList(),
                     showLicenseDialog = false
                 )
+                next.copy(entryStage = resolveRequiredStage(next))
             }
         }
     }
 
-    fun openSettings() {
-        _uiState.update { it.copy(showSettingsDialog = true) }
-    }
-
-    fun dismissSettings() {
-        _uiState.update { it.copy(showSettingsDialog = false) }
-    }
+    fun openSettings() { _uiState.update { it.copy(showSettingsDialog = true) } }
+    fun dismissSettings() { _uiState.update { it.copy(showSettingsDialog = false) } }
 
     fun saveSandboxConfig(config: SandboxConfig) {
         viewModelScope.launch {
             prefs.saveSandboxConfig(config)
-            if (currentAuthUid != null) {
-                firestoreRepo.saveUserConfig(config)
-            }
+            if (currentAuthUid != null) firestoreRepo.saveUserConfig(config)
             _uiState.update { it.copy(showSettingsDialog = false) }
-            appendLog(
-                "⚙ Config saved: Region=${config.region} • Bots=${config.botCount} • Proxy=${config.proxyMode}",
-                LogSeverity.ACCENT
-            )
+            appendLog("⚙ Config saved: Region=${config.region} • Bots=${config.botCount} • Proxy=${config.proxyMode}", LogSeverity.ACCENT)
         }
     }
 
     fun openAdminGate() {
-        _uiState.update {
-            it.copy(
-                showSettingsDialog = false,
-                showAdminGateDialog = true,
-                adminGateError = null
-            )
-        }
+        _uiState.update { it.copy(showSettingsDialog = false, showAdminGateDialog = true, adminGateError = null) }
     }
 
     fun dismissAdminGate() {
@@ -830,45 +993,155 @@ class MainViewModel(
     fun submitAdminKey(input: String) {
         if (licenseManager.isValidAdminAuthorization(input)) {
             _uiState.update {
-                it.copy(
-                    showAdminGateDialog = false,
-                    adminGateError = null,
-                    showAdminPanelDialog = true
-                )
+                it.copy(isAdminSession = true, showAdminGateDialog = false, adminGateError = null, showAdminPanelDialog = true)
             }
         } else {
             _uiState.update { it.copy(adminGateError = "Invalid authorization key.") }
         }
     }
 
-    fun dismissAdminPanel() {
-        _uiState.update { it.copy(showAdminPanelDialog = false) }
+    fun dismissAdminPanel() { _uiState.update { it.copy(showAdminPanelDialog = false) } }
+
+    // --- Admin Policy, Telegram Bot & Control Center Actions ---
+    fun updateAdminPolicy(updated: AdminControlPolicy) {
+        viewModelScope.launch {
+            saveAdminPolicyInternal(updated)
+            _uiState.update { it.copy(adminFileStatusMessage = "☁ Policy saved & synced to Cloud Vault") }
+        }
+    }
+
+    private suspend fun saveAdminPolicyInternal(updated: AdminControlPolicy) {
+        val withStamp = updated.copy(updatedAtMs = System.currentTimeMillis())
+        prefs.saveAdminPolicy(withStamp)
+        rtdbRepo.saveAdminPolicy(withStamp)
+        val mergedCfg = _uiState.value.sandboxConfig.copy(
+            maintenanceEnabled = withStamp.maintenanceEnabled,
+            telegramChannelUrl = withStamp.telegramChannelUrl,
+            maintenanceMessage = withStamp.maintenanceMessage
+        )
+        prefs.saveSandboxConfig(mergedCfg)
+        if (currentAuthUid != null) firestoreRepo.saveUserConfig(mergedCfg)
+        _uiState.update { it.copy(adminPolicy = withStamp, sandboxConfig = mergedCfg) }
+    }
+
+    fun refreshAdminCloudData() {
+        viewModelScope.launch {
+            rtdbRepo.fetchAdminPolicy()?.let { prefs.saveAdminPolicy(it) }
+            val report = provisioner.provisionWorkspace()
+            val modules = provisioner.listVaultModules()
+            _uiState.update {
+                it.copy(
+                    workspaceReport = report,
+                    vaultModules = modules,
+                    requirements = report.requirements,
+                    isRtdbConnected = rtdbRepo.isConnected(),
+                    adminFileStatusMessage = "☁ Synced live status from Firebase RTDB"
+                )
+            }
+        }
+    }
+
+    fun verifyAndSaveBotToken(rawToken: String) {
+        viewModelScope.launch {
+            val (_, msg) = coordinator.verifyAndSaveBotToken(rawToken, _uiState.value.adminPolicy) { saveAdminPolicyInternal(it) }
+            _uiState.update { it.copy(adminFileStatusMessage = msg) }
+        }
+    }
+
+    fun toggleTelegramBotRunning(enable: Boolean) {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val msg = coordinator.setBotRunningState(
+                enable = enable,
+                shieldId = state.deviceShieldId,
+                currentPolicy = state.adminPolicy,
+                policyProvider = { _uiState.value.adminPolicy },
+                savePolicy = { saveAdminPolicyInternal(it) }
+            )
+            _uiState.update { it.copy(adminFileStatusMessage = msg) }
+        }
+    }
+
+    fun quickGenerateAndSendBotKey(targetChatId: String?) {
+        viewModelScope.launch {
+            val (keyCode, msg, _) = coordinator.quickGenerateAndSendBotKey(targetChatId, _uiState.value.adminPolicy)
+            _uiState.update {
+                it.copy(latestGeneratedKey = keyCode ?: it.latestGeneratedKey, adminFileStatusMessage = msg)
+            }
+        }
+    }
+
+    fun addBotAdminChatId(chatId: Long) {
+        val current = _uiState.value.adminPolicy
+        val nextIds = (current.adminChatIds + chatId).distinct()
+        updateAdminPolicy(current.copy(adminChatIds = nextIds))
+    }
+
+    fun removeBotAdminChatId(chatId: Long) {
+        val current = _uiState.value.adminPolicy
+        updateAdminPolicy(current.copy(adminChatIds = current.adminChatIds.filterNot { it == chatId }))
+    }
+
+    fun sendBotAdminPanel(chatId: Long) {
+        viewModelScope.launch {
+            val msg = coordinator.sendAdminPanelToChat(chatId, _uiState.value.adminPolicy)
+            _uiState.update { it.copy(adminFileStatusMessage = msg) }
+        }
+    }
+
+    fun updateVipBanner(title: String, subtitle: String, channelUrl: String) {
+        val current = _uiState.value.adminPolicy
+        updateAdminPolicy(
+            current.copy(
+                freeDropBannerTitle = title.ifBlank { "Daily Free VIP Key Drop" },
+                freeDropBannerSubtitle = subtitle.ifBlank { "Daily fresh VIP keys posted inside our Official Telegram Channel!" },
+                telegramChannelUrl = channelUrl.trim()
+            )
+        )
+    }
+
+    fun postFreeDrop(target: String, title: String, body: String, includeKey: Boolean, devices: Int, minutes: Long, btnLabel: String, btnUrl: String) {
+        viewModelScope.launch {
+            val (code, msg) = coordinator.postFreeDrop(target, title, body, includeKey, devices, minutes, btnLabel, btnUrl, _uiState.value.adminPolicy)
+            _uiState.update { it.copy(latestGeneratedKey = code ?: it.latestGeneratedKey, adminFileStatusMessage = msg) }
+        }
+    }
+
+    fun toggleBlockDevice(shieldId: String, blocked: Boolean, reason: String) {
+        viewModelScope.launch {
+            val res = rtdbRepo.setDeviceBlocked(shieldId, blocked, reason)
+            val msg = if (res.isSuccess) {
+                if (blocked) "🚫 Blocked $shieldId" else "✅ Unblocked $shieldId"
+            } else {
+                "⚠️ Block update failed"
+            }
+            _uiState.update { it.copy(adminFileStatusMessage = msg) }
+        }
+    }
+
+    fun markAlertsRead() {
+        viewModelScope.launch { rtdbRepo.markAllTamperAlertsRead(_uiState.value.tamperAlerts) }
+    }
+
+    fun clearAlerts() {
+        viewModelScope.launch { rtdbRepo.clearTamperAlerts() }
     }
 
     fun generateAdminLicenseKey(maxDevices: Int, durationMinutes: Long, note: String) {
+        generateAdminLicenseKey(maxDevices, durationMinutes, note, _uiState.value.adminPolicy.keyPrefix, true)
+    }
+
+    fun generateAdminLicenseKey(maxDevices: Int, durationMinutes: Long, note: String, prefix: String, allowUserReset: Boolean) {
         viewModelScope.launch {
-            val res = licenseManager.createLicenseKey(
-                maxDevices = maxDevices.coerceAtLeast(1),
-                durationMinutes = durationMinutes.coerceAtLeast(1L),
-                note = note
-            )
+            val res = licenseManager.createLicenseKey(maxDevices.coerceAtLeast(1), durationMinutes.coerceAtLeast(1L), note, prefix, allowUserReset)
             res.onSuccess { outcome ->
-                if (outcome.syncedToCloud) {
-                    appendLog("🗝️ License key saved to Firebase Cloud: ${outcome.key.keyCode}", LogSeverity.SUCCESS)
-                    _uiState.update {
-                        it.copy(adminFileStatusMessage = "☁ Saved ${outcome.key.keyCode} to Firebase Cloud")
-                    }
-                } else if (currentAuthUid == null) {
-                    appendLog("🗝️ License key saved locally: ${outcome.key.keyCode}", LogSeverity.SUCCESS)
-                    _uiState.update {
-                        it.copy(adminFileStatusMessage = "🗝️ Saved ${outcome.key.keyCode} locally (Connect Google in Admin for Cloud Sync)")
-                    }
-                } else {
-                    val errMsg = outcome.cloudError ?: "Pending cloud connection"
-                    appendLog("⚠️ Key ${outcome.key.keyCode} cached locally (Firebase: $errMsg)", LogSeverity.WARNING)
-                    _uiState.update {
-                        it.copy(adminFileStatusMessage = "Saved locally; Firebase sync pending: $errMsg")
-                    }
+                appendLog("🗝️ Key created: ${outcome.key.keyCode}", LogSeverity.SUCCESS)
+                _uiState.update {
+                    it.copy(
+                        latestGeneratedKey = outcome.key.keyCode,
+                        adminFileStatusMessage = if (outcome.syncedToCloud) "☁ Saved ${outcome.key.keyCode} to Firebase Cloud"
+                        else "🗝️ Saved ${outcome.key.keyCode} locally"
+                    )
                 }
             }
         }
@@ -877,69 +1150,72 @@ class MainViewModel(
     fun resetAdminKey(keyCode: String) {
         viewModelScope.launch {
             licenseManager.resetKey(keyCode)
-            appendLog("🔄 Key $keyCode reset (device slots & timer cleared).", LogSeverity.ACCENT)
+            appendLog("🔄 Key $keyCode reset.", LogSeverity.ACCENT)
         }
     }
 
     fun toggleRevokeKey(keyCode: String, revoked: Boolean) {
-        viewModelScope.launch {
-            licenseManager.toggleRevoke(keyCode, revoked)
-        }
+        viewModelScope.launch { licenseManager.toggleRevoke(keyCode, revoked) }
+    }
+
+    fun toggleKeyResettable(keyCode: String, allowReset: Boolean) {
+        viewModelScope.launch { licenseManager.toggleKeyResettable(keyCode, allowReset) }
     }
 
     fun deleteAdminKey(keyCode: String) {
-        viewModelScope.launch {
-            licenseManager.deleteKey(keyCode)
-        }
+        viewModelScope.launch { licenseManager.deleteKey(keyCode) }
     }
 
     fun importAdminSingleFile(uri: Uri) {
         viewModelScope.launch {
-            val res = provisioner.importSingleUri(uri)
-            res.onSuccess { result ->
+            provisioner.importSingleUri(uri).onSuccess { result ->
                 val onlineCount = pushVaultFilesOnline(result.extractedFiles)
                 val cloudNote = if (onlineCount > 0) " • synced $onlineCount online" else ""
-                refreshVaultAfterAdminChange(
-                    "Imported & encrypted ${result.extractedFiles.size} file(s): ${result.extractedFiles.joinToString()}$cloudNote"
-                )
+                refreshVaultAfterAdminChange("Imported & encrypted ${result.extractedFiles.size} file(s)$cloudNote")
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(adminFileStatusMessage = "Upload failed: ${err.localizedMessage ?: "Invalid file"}")
-                }
+                _uiState.update { it.copy(adminFileStatusMessage = "Upload failed: ${err.localizedMessage ?: "Invalid file"}") }
             }
         }
     }
 
     fun importAdminZipArchive(uri: Uri) {
         viewModelScope.launch {
-            val res = provisioner.importZipUri(uri)
-            res.onSuccess { result ->
-                val skippedText = if (result.skippedFiles.isNotEmpty()) {
-                    " (skipped ${result.skippedFiles.size})"
-                } else {
-                    ""
-                }
+            provisioner.importZipUri(uri).onSuccess { result ->
                 val onlineCount = pushVaultFilesOnline(result.extractedFiles)
                 val cloudNote = if (onlineCount > 0) " • synced $onlineCount online" else ""
-                refreshVaultAfterAdminChange(
-                    "Extracted & encrypted ${result.extractedFiles.size} file(s)$skippedText$cloudNote — ready to run"
-                )
+                refreshVaultAfterAdminChange("Extracted & encrypted ${result.extractedFiles.size} file(s)$cloudNote — ready to run")
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(adminFileStatusMessage = "ZIP extract failed: ${err.localizedMessage ?: "Invalid archive"}")
-                }
+                _uiState.update { it.copy(adminFileStatusMessage = "ZIP extract failed: ${err.localizedMessage ?: "Invalid archive"}") }
             }
         }
     }
 
-    fun readAdminModuleCode(fileName: String): String {
-        return provisioner.readWorkspaceFile(fileName).orEmpty()
+    fun addCustomRequirement(pkgSpec: String) {
+        viewModelScope.launch {
+            val (ok, msg) = coordinator.addRequirementAndSync(pkgSpec) { pushVaultFilesOnline(it) }
+            if (ok) refreshVaultAfterAdminChange(msg) else _uiState.update { it.copy(adminFileStatusMessage = msg) }
+        }
     }
+
+    fun removeCustomRequirement(pkgSpec: String) {
+        viewModelScope.launch {
+            val msg = coordinator.removeRequirementAndSync(pkgSpec) { pushVaultFilesOnline(it) }
+            refreshVaultAfterAdminChange(msg)
+        }
+    }
+
+    fun reSealVault() {
+        viewModelScope.launch {
+            val count = provisioner.reSealAllVaultModules()
+            refreshVaultAfterAdminChange("🔐 Re-sealed & verified $count AES-256-GCM encrypted vault files")
+        }
+    }
+
+    fun readAdminModuleCode(fileName: String): String = provisioner.readWorkspaceFile(fileName).orEmpty()
 
     fun saveAdminModuleCode(fileName: String, content: String) {
         viewModelScope.launch {
-            val ok = provisioner.writeWorkspaceFile(fileName, content, markModified = true)
-            if (ok) {
+            if (provisioner.writeWorkspaceFile(fileName, content, markModified = true)) {
                 val onlineCount = pushVaultFilesOnline(listOf(fileName))
                 val cloudNote = if (onlineCount > 0) " & updated online" else ""
                 refreshVaultAfterAdminChange("Saved & encrypted $fileName in vault$cloudNote")
@@ -951,67 +1227,42 @@ class MainViewModel(
 
     fun deleteAdminModule(fileName: String) {
         viewModelScope.launch {
-            val ok = provisioner.deleteWorkspaceFile(fileName)
-            if (ok) {
-                if (currentAuthUid != null) {
-                    firestoreRepo.markVaultModuleDeleted(fileName)
-                }
-                val cloudNote = if (currentAuthUid != null) " & removed online" else ""
-                refreshVaultAfterAdminChange("Deleted $fileName from encrypted vault$cloudNote")
-            } else {
-                _uiState.update { it.copy(adminFileStatusMessage = "Could not delete $fileName") }
+            if (provisioner.deleteWorkspaceFile(fileName)) {
+                if (currentAuthUid != null) firestoreRepo.markVaultModuleDeleted(fileName)
+                rtdbRepo.markVaultModuleDeleted(fileName)
+                refreshVaultAfterAdminChange("Deleted $fileName from encrypted vault")
             }
         }
     }
 
     fun runAdminModule(fileName: String) {
-        if (fileName in setOf("main.py", "br_engine.py")) {
-            _uiState.update {
-                it.copy(
-                    showAdminPanelDialog = false,
-                    adminFileStatusMessage = "Starting $fileName..."
-                )
-            }
-            onStartClickedInternal(fileName)
-        } else {
-            _uiState.update {
-                it.copy(
-                    showAdminPanelDialog = false,
-                    adminFileStatusMessage = "Running $fileName in Live Console..."
-                )
-            }
-            EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, _uiState.value.sandboxConfig)
-        }
+        _uiState.update { it.copy(showAdminPanelDialog = false, adminFileStatusMessage = "Running $fileName...") }
+        if (fileName in setOf("main.py", "br_engine.py")) onStartClickedInternal(fileName)
+        else EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, _uiState.value.sandboxConfig)
     }
 
     fun restoreDefaultVaultFiles() {
         viewModelScope.launch {
             val report = provisioner.restoreDefaultBundledFiles()
             val modules = provisioner.listVaultModules()
-            val accounts = dataRepo.loadAccounts()
-            val clans = dataRepo.loadClanHistory()
-            val glory = dataRepo.loadGlorySnapshot()
             _uiState.update {
                 it.copy(
                     workspaceReport = report,
                     vaultModules = modules,
-                    loadedAccounts = accounts,
-                    clanHistory = clans,
-                    glorySnapshot = glory,
+                    requirements = report.requirements,
                     adminFileStatusMessage = "Restored ${report.installedFiles.size} default encrypted modules"
                 )
             }
-            appendLog("🔄 Vault restored to ${report.installedFiles.size} default encrypted modules", LogSeverity.ACCENT)
         }
     }
 
     private suspend fun pushVaultFilesOnline(fileNames: List<String>): Int {
-        if (currentAuthUid == null || fileNames.isEmpty()) return 0
         var synced = 0
         for (name in fileNames.distinct()) {
             val content = provisioner.readWorkspaceFile(name) ?: continue
-            val res = firestoreRepo.upsertVaultModule(name, content)
-            if (res.isSuccess) synced++
+            val fsOk = if (currentAuthUid != null) firestoreRepo.upsertVaultModule(name, content).isSuccess else false
+            val rtdbOk = rtdbRepo.upsertVaultModule(name, content).isSuccess
+            if (fsOk || rtdbOk) synced++
         }
         return synced
     }
@@ -1026,6 +1277,7 @@ class MainViewModel(
             it.copy(
                 workspaceReport = report,
                 vaultModules = modules,
+                requirements = report.requirements,
                 loadedAccounts = accounts,
                 clanHistory = clans,
                 glorySnapshot = glory,
@@ -1036,59 +1288,29 @@ class MainViewModel(
     }
 
     fun saveMaintenanceSettings(enabled: Boolean, telegramUrl: String, message: String) {
-        viewModelScope.launch {
-            val current = _uiState.value.sandboxConfig
-            val updated = current.copy(
+        updateAdminPolicy(
+            _uiState.value.adminPolicy.copy(
                 maintenanceEnabled = enabled,
                 telegramChannelUrl = telegramUrl.trim(),
                 maintenanceMessage = message.trim().ifBlank { SandboxConfig.DEFAULT_MAINTENANCE_MESSAGE }
             )
-            prefs.saveSandboxConfig(updated)
-            if (currentAuthUid != null) {
-                firestoreRepo.saveUserConfig(updated)
-            }
-            if (enabled) {
-                EngineRuntimeController.stopAutomation(
-                    context = appContext,
-                    status = HostRuntimeStatus.STOPPED,
-                    label = "Maintenance",
-                    logMessage = "🛠️ Maintenance Mode enabled by Admin.",
-                    logSeverity = LogSeverity.WARNING
-                )
-            } else {
-                EngineRuntimeController.setIdleLabel(HostRuntimeStatus.READY, "Ready")
-                appendLog("✅ Maintenance Mode disabled by Admin.", LogSeverity.SUCCESS)
-            }
-            _uiState.update {
-                it.copy(
-                    sandboxLabel = if (enabled) "Maintenance" else "Ready",
-                    adminFileStatusMessage = if (enabled) "Maintenance Mode ON" else "Maintenance Mode OFF"
-                )
-            }
-        }
+        )
     }
 
-    fun dismissMaintenanceDialog() {
-        _uiState.update { it.copy(showMaintenanceDialog = false) }
-    }
+    fun dismissMaintenanceDialog() { _uiState.update { it.copy(showMaintenanceDialog = false) } }
 
     fun openHud() {
         viewModelScope.launch {
-            val accounts = dataRepo.loadAccounts()
-            val clans = dataRepo.loadClanHistory()
-            val glory = dataRepo.loadGlorySnapshot()
             _uiState.update {
                 it.copy(
-                    loadedAccounts = accounts,
-                    clanHistory = clans,
-                    glorySnapshot = glory,
+                    loadedAccounts = dataRepo.loadAccounts(),
+                    clanHistory = dataRepo.loadClanHistory(),
+                    glorySnapshot = dataRepo.loadGlorySnapshot(),
                     showHudDialog = true
                 )
             }
         }
     }
 
-    fun dismissHud() {
-        _uiState.update { it.copy(showHudDialog = false) }
-    }
+    fun dismissHud() { _uiState.update { it.copy(showHudDialog = false) } }
 }

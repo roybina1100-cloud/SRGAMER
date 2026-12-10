@@ -269,10 +269,47 @@ class WorkspaceProvisioner(private val context: Context) {
         return finalLines.map { pkg ->
             RequirementStatus(
                 packageName = pkg,
-                nativeRuntimeModule = nativeRequirementMap[pkg] ?: "Built-in Kotlin Runtime Adapter",
+                nativeRuntimeModule = nativeRequirementMap[pkg.substringBefore("==").substringBefore(">=").lowercase()]
+                    ?: "Built-in Kotlin Runtime Adapter",
                 installed = true
             )
         }
+    }
+
+    suspend fun addCustomRequirement(packageSpec: String): Boolean = withContext(Dispatchers.IO) {
+        val clean = packageSpec.trim()
+        if (clean.isBlank()) return@withContext false
+        val entries = clean.split(Regex("[,\\n]+")).map { it.trim() }.filter { it.isNotBlank() }
+        if (entries.isEmpty()) return@withContext false
+        val current = readWorkspaceFile("requirements.txt")
+            ?.lines()
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.toMutableSet()
+            ?: linkedSetOf()
+        current.addAll(entries)
+        writeWorkspaceFile("requirements.txt", current.joinToString("\n") + "\n", markModified = true)
+    }
+
+    suspend fun removeCustomRequirement(packageSpec: String): Boolean = withContext(Dispatchers.IO) {
+        val current = readWorkspaceFile("requirements.txt")
+            ?.lines()
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() && !it.equals(packageSpec.trim(), ignoreCase = true) }
+            ?: emptyList()
+        writeWorkspaceFile("requirements.txt", current.joinToString("\n") + "\n", markModified = true)
+    }
+
+    suspend fun reSealAllVaultModules(): Int = withContext(Dispatchers.IO) {
+        val names = listAllKnownNamesSync()
+        var sealed = 0
+        for (name in names) {
+            val content = readWorkspaceFile(name) ?: continue
+            val slot = VaultCipher.vaultSlotName(name)
+            writeEncryptedSlot(slot, VaultCipher.encryptBytes(content.toByteArray(StandardCharsets.UTF_8)))
+            sealed++
+        }
+        sealed
     }
 
     fun listAllKnownNamesSync(): List<String> {

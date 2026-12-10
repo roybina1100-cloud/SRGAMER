@@ -1,0 +1,228 @@
+{
+  "3057260181": {
+    "initial_total_glory": 1348,
+    "initial_weekly_glory": 0,
+    "started_at": 1796314254.1707747,
+    "history": [
+      {
+        "t": 1796314254,
+        "time": "21:41",
+        "total_glory": 0,
+        "weekly_glory": 0,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796314299,
+        "time": "21:41",
+        "total_glory": 1348,
+        "weekly_glory": 1348,
+        "weekly_gained": 1348,
+        "total_gained": 0
+      },
+      {
+        "t": 1796314327,
+        "time": "21:42",
+        "total_glory": 1776,
+        "weekly_glory": 1776,
+        "weekly_gained": 1776,
+        "total_gained": 428
+      },
+      {
+        "t": 1796314381,
+        "time": "21:43",
+        "total_glory": 2174,
+        "weekly_glory": 2174,
+        "weekly_gained": 2174,
+        "total_gained": 826
+      },
+      {
+        "t": 1796314428,
+        "time": "21:43",
+        "total_glory": 2174,
+        "weekly_glory": 2174,
+        "weekly_gained": 2174,
+        "total_gained": 826
+      },
+      {
+        "t": 1796314503,
+        "time": "21:45",
+        "total_glory": 2174,
+        "weekly_glory": 2174,
+        "weekly_gained": 2174,
+        "total_gained": 826
+      },
+      {
+        "t": 1796314549,
+        "time": "21:45",
+        "total_glory": 2174,
+        "weekly_glory": 2174,
+        "weekly_gained": 2174,
+        "total_gained": 826
+      },
+      {
+        "t": 1796314601,
+        "time": "21:46",
+        "total_glory": 2174,
+        "weekly_glory": 2174,
+        "weekly_gained": 2174,
+        "total_gained": 826
+      },
+      {
+        "t": 1796314669,
+        "time": "21:47",
+        "total_glory": 2174,
+        "weekly_glory": 2174,
+        "weekly_gained": 2174,
+        "total_gained": 826
+      },
+      {
+        "t": 1796314778,
+        "time": "21:49",
+        "total_glory": 2174,
+        "weekly_glory": 2174,
+        "weekly_gained": 2174,
+        "total_gained": 826
+      }
+    ],
+    "last_info": {
+      "clan_id": "3057260181",
+      "clan_name": "JUST_TEST\u2075\u00b2",
+      "captain_uid": 19283276642,
+      "level": 1,
+      "capacity": 20,
+      "member_count": 10,
+      "slogan": "Welcome!",
+      "region": "IND",
+      "honor_points": 202649,
+      "total_glory": 2174,
+      "weekly_glory": 2174,
+      "next_reward_at": 1796596200
+    }
+  },
+  "3051630715": {
+    "initial_total_glory": 6136,
+    "initial_weekly_glory": 4722,
+    "started_at": 1796342418.501017,
+    "history": [
+      {
+        "t": 1796342418,
+        "time": "05:30",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796342481,
+        "time": "05:31",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796342540,
+        "time": "05:32",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796342625,
+        "time": "05:34",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796342711,
+        "time": "05:35",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796343006,
+        "time": "05:40",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796343070,
+        "time": "05:41",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796343127,
+        "time": "05:42",
+        "total_glory": 6136,
+        "weekly_glory": 4722,
+        "weekly_gained": 0,
+        "total_gained": 0
+      },
+      {
+        "t": 1796343196,
+        "time": "05:43",
+        "total_glory": 7285,
+        "weekly_glory": 5871,
+        "weekly_gained": 1149,
+        "total_gained": 1149
+      },
+      {
+        "t": 1796343243,
+        "time": "05:44",
+        "total_glory": 7285,
+        "weekly_glory": 5871,
+        "weekly_gained": 1149,
+        "total_gained": 1149
+      },
+      {
+        "t": 1796343298,
+        "time": "05:45",
+        "total_glory": 7285,
+        "weekly_glory": 5871,
+        "weekly_gained": 1149,
+        "total_gained": 1149
+      },
+      {
+        "t": 1796343358,
+        "time": "05:46",
+        "total_glory": 7285,
+        "weekly_glory": 5871,
+        "weekly_gained": 1149,
+        "total_gained": 1149
+      },
+      {
+        "t": 1796343670,
+        "time": "05:51",
+        "total_glory": 7561,
+        "weekly_glory": 6147,
+        "weekly_gained": 1425,
+        "total_gained": 1425
+      }
+    ],
+    "last_info": {
+      "clan_id": "3051630715",
+      "clan_name": "SURYA_1",
+      "captain_uid": 14628921833,
+      "level": 1,
+      "capacity": 20,
+      "member_count": 13,
+      "slogan": "Welcome!",
+      "region": "IND",
+      "honor_points": 202649,
+      "total_glory": 7561,
+      "weekly_glory": 6147,
+      "next_reward_at": 1796596200
+    }
+  }
+}

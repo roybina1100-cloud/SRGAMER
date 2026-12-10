@@ -2,13 +2,24 @@ package com.example
 
 import com.example.data.local.LicenseManager
 import com.example.data.local.SandboxConfig
+import com.example.data.remote.AdminControlPolicy
+import com.example.data.remote.BlockedDeviceRecord
+import com.example.data.remote.BotFailoverLease
+import com.example.data.remote.DevicePresenceInfo
+import com.example.data.remote.RealtimeVaultSyncRepository
+import com.example.data.remote.RtdbEncryptedLicense
+import com.example.data.remote.RtdbEncryptedVaultModule
+import com.example.data.remote.TamperAlertRecord
 import com.example.engine.CryptoUtils
 import com.example.engine.GarenaPacketCodec
 import com.example.engine.ProtoWireCodec
 import com.example.engine.ProxyManager
+import com.example.engine.TelegramBotEngine
+import com.example.engine.TelegramInlineButton
 import com.example.engine.VaultScriptRuntime
 import com.example.engine.WorkspaceProvisioner
 import com.example.security.VaultCipher
+import com.google.gson.reflect.TypeToken
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -331,5 +342,135 @@ class SrTermHostUnitTest {
             .digest(("sr_termhost_admin_vault_salt_9f3a::$candidate").toByteArray(java.nio.charset.StandardCharsets.UTF_8))
         val hex = digest.joinToString("") { "%02x".format(it) }
         assertEquals("17406e2e6aab8ea48d87685023e3f5f9c5209f25fab3bf3ceefd0ec7bcf9fa1f", hex)
+    }
+
+    @Test
+    fun gsonRtdbModelsAndTypeTokenRoundTripWorksCleanly() {
+        val gson = RealtimeVaultSyncRepository.createConfiguredGson()
+        val listType = object : TypeToken<List<String>>() {}.type
+        val devicesJson = gson.toJson(listOf("android-dev1", "android-dev2"), listType)
+        val parsedDevices: List<String> = gson.fromJson(devicesJson, listType)
+        assertEquals(listOf("android-dev1", "android-dev2"), parsedDevices)
+
+        val licenseDto = RtdbEncryptedLicense(
+            keyCode = "SR-ABCD-1234-EFGH-5678",
+            maxDevices = 5,
+            durationMinutes = 1440L,
+            createdAtMs = 1712000000L,
+            firstActivatedAtMs = 1712000500L,
+            expiresAtMs = 1712086900L,
+            boundDevicesEnc = "enc1:mockCipherPayload",
+            revoked = false,
+            noteEnc = "enc1:mockNote",
+            updatedAtMs = 1712000600L
+        )
+        val licenseJson = gson.toJson(licenseDto)
+        val restoredLicense = gson.fromJson(licenseJson, RtdbEncryptedLicense::class.java)
+        assertEquals(licenseDto, restoredLicense)
+
+        val vaultDto = RtdbEncryptedVaultModule(
+            slotId = "v_1234567890abcdef",
+            encryptedName = "enc1:name",
+            encryptedPayload = "enc1:payload",
+            sizeBytes = 1024,
+            deleted = false,
+            updatedAtMs = 1712000700L
+        )
+        val restoredVault = gson.fromJson(gson.toJson(vaultDto), RtdbEncryptedVaultModule::class.java)
+        assertEquals(vaultDto, restoredVault)
+    }
+
+    @Test
+    fun adminControlPolicyEncryptsTokensAndRoundTripsCleanly() {
+        val gson = RealtimeVaultSyncRepository.createConfiguredGson()
+        val policy = AdminControlPolicy(
+            vipOnlyMode = false,
+            terminalInputLock = true,
+            pauseRuntimeLaunches = true,
+            maintenanceEnabled = true,
+            forceUpdateGate = true,
+            minVersionCode = 5,
+            userPanelAiAssistant = true,
+            encryptionEnabled = true,
+            autoInstallRequirements = true,
+            telegramBotUsername = "FFLIKESR_BOT",
+            telegramBotRunning = true,
+            multiDeviceFailover = true,
+            userAllowedDurationMinutes = 2880L,
+            userMaxDevices = 3,
+            userMaxKeysPerUser = 2,
+            allowUserKeyReset = true,
+            userMaxResetsPerKey = 4,
+            keyPrefix = "SR-GAMER",
+            adminChatIds = listOf(8282279620L, 123456789L)
+        )
+            .withBotToken("123456:ABC-DEF-test-token")
+            .withWebhookEndpoint("https://bot.example.com/api/telegram")
+
+        assertTrue(policy.telegramBotTokenEnc.startsWith("enc1:"))
+        assertFalse(policy.telegramBotTokenEnc.contains("ABC-DEF-test-token"))
+        assertEquals("123456:ABC-DEF-test-token", policy.decodedBotToken())
+        assertEquals("https://bot.example.com/api/telegram", policy.decodedWebhookEndpoint())
+
+        val serialized = gson.toJson(policy)
+        val restored = gson.fromJson(serialized, AdminControlPolicy::class.java)
+        assertEquals(policy, restored)
+        assertEquals("123456:ABC-DEF-test-token", restored.decodedBotToken())
+        assertEquals(listOf(8282279620L, 123456789L), restored.adminChatIds)
+    }
+
+    @Test
+    fun shieldIdDerivationIsDeterministicAndFormattedCorrectly() {
+        val shieldA = LicenseManager.computeShieldId("android-abc12345")
+        val shieldA2 = LicenseManager.computeShieldId("android-abc12345")
+        val shieldB = LicenseManager.computeShieldId("android-xyz99999")
+        assertEquals(shieldA, shieldA2)
+        assertTrue(shieldA.matches(Regex("^SHIELD-[0-9A-F]{5}$")))
+        assertTrue(shieldB.matches(Regex("^SHIELD-[0-9A-F]{5}$")))
+        assertFalse(shieldA == shieldB)
+        assertEquals("SHIELD-00000", LicenseManager.computeShieldId(""))
+    }
+
+    @Test
+    fun telegramInlineKeyboardBuildsValidMarkupJson() {
+        val markup = TelegramBotEngine.buildReplyMarkupJson(
+            listOf(
+                listOf(
+                    TelegramInlineButton("⚡ Generate Key", callbackData = TelegramBotEngine.CB_GEN_KEY),
+                    TelegramInlineButton("📢 Channel", url = "https://t.me/srgamer")
+                )
+            )
+        )
+        val kb = markup.getAsJsonArray("inline_keyboard")
+        assertEquals(1, kb.size())
+        val row = kb[0].asJsonArray
+        assertEquals(2, row.size())
+        assertEquals("⚡ Generate Key", row[0].asJsonObject.get("text").asString)
+        assertEquals(TelegramBotEngine.CB_GEN_KEY, row[0].asJsonObject.get("callback_data").asString)
+        assertEquals("https://t.me/srgamer", row[1].asJsonObject.get("url").asString)
+    }
+
+    @Test
+    fun devicePresenceBlockedAndFailoverDtosRoundTripViaGson() {
+        val gson = RealtimeVaultSyncRepository.createConfiguredGson()
+        val dev = DevicePresenceInfo(
+            shieldId = "SHIELD-C3FF0",
+            deviceId = "android-test",
+            deviceModel = "Pixel 9",
+            activeKeyCode = "SR-GAMER-8829AX",
+            isVip = true,
+            isOnline = true,
+            lastSeenMs = 1712000900L
+        )
+        assertEquals(dev, gson.fromJson(gson.toJson(dev), DevicePresenceInfo::class.java))
+
+        val blk = BlockedDeviceRecord(shieldId = "SHIELD-DEAD1", reason = "Violation", blockedAtMs = 1712000950L)
+        assertEquals(blk, gson.fromJson(gson.toJson(blk), BlockedDeviceRecord::class.java))
+
+        val alert = TamperAlertRecord(id = "alert_1", shieldId = "SHIELD-DEAD1", reason = "Invalid key", timestampMs = 1712000999L, read = false)
+        assertEquals(alert, gson.fromJson(gson.toJson(alert), TamperAlertRecord::class.java))
+
+        val lease = BotFailoverLease(leaderShieldId = "SHIELD-C3FF0", leaderModel = "Pixel 9", expiresAtMs = 1712005000L, updatedAtMs = 1712001000L)
+        assertEquals(lease, gson.fromJson(gson.toJson(lease), BotFailoverLease::class.java))
     }
 }

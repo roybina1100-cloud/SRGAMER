@@ -88,13 +88,23 @@ object VaultCipher {
             System.arraycopy(iv, 0, this, 0, iv.size)
             System.arraycopy(ct, 0, this, iv.size, ct.size)
         }
-        return STRING_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+        val encoded = try {
+            Base64.encodeToString(combined, Base64.NO_WRAP)
+        } catch (_: Throwable) {
+            java.util.Base64.getEncoder().encodeToString(combined)
+        }
+        return STRING_PREFIX + encoded
     }
 
     fun decryptText(encoded: String): String {
         if (!encoded.startsWith(STRING_PREFIX)) return encoded
         return runCatching {
-            val combined = Base64.decode(encoded.removePrefix(STRING_PREFIX), Base64.NO_WRAP)
+            val payload = encoded.removePrefix(STRING_PREFIX)
+            val combined = try {
+                Base64.decode(payload, Base64.NO_WRAP)
+            } catch (_: Throwable) {
+                java.util.Base64.getDecoder().decode(payload)
+            }
             if (combined.size <= IV_BYTES + 16) return encoded
             val iv = combined.copyOfRange(0, IV_BYTES)
             val ct = combined.copyOfRange(IV_BYTES, combined.size)

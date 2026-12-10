@@ -13,5 +13,7 @@ data class LicenseKeyEntity(
     val expiresAtMs: Long? = null,
     val boundDeviceIdsJson: String = "[]",
     val isRevoked: Boolean = false,
-    val note: String = ""
+    val note: String = "",
+    val allowUserReset: Boolean = true,
+    val resetCount: Int = 0
 )

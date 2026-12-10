@@ -23,19 +23,23 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.remote.FirebaseManager
 import com.example.data.remote.FirestoreRepository
 import com.example.engine.LogSeverity
 import com.example.ui.AdminAuthGateDialog
-import com.example.ui.AdminPanelDialog
+import com.example.ui.AdminControlCenterScreen
 import com.example.ui.LicenseVerificationDialog
 import com.example.ui.LiveHudDialog
 import com.example.ui.MaintenanceNoticeDialog
 import com.example.ui.SettingsConfigDialog
+import com.example.ui.SrSplashScreen
 import com.example.ui.SrTermHostScreen
+import com.example.ui.VipLicenseGateScreen
 import com.example.ui.attemptAutoSignIn
 import com.example.ui.onGoogleSignInClicked
 import com.example.ui.signOutFromGoogle
 import com.example.ui.theme.SrTermHostTheme
+import com.example.viewmodel.AppEntryStage
 import com.example.viewmodel.MainViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -58,6 +62,8 @@ internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        FirebaseManager.initialize(this)
+        FirebaseManager.logEvent(this, "app_open", mapOf("entry" to "direct"))
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -81,14 +87,13 @@ private fun AppNavigation(activity: ComponentActivity) {
     val scope = rememberCoroutineScope()
     val credentialManager = remember(activity) { CredentialManager.create(activity) }
 
-    // Attempt silent Google session restore without blocking launch
     LaunchedEffect(isFirebaseAvailable) {
         if (isFirebaseAvailable) {
             attemptAutoSignIn(
                 context = activity,
                 credentialManager = credentialManager,
-                onAuthSuccess = { /* authStateFlow updates automatically */ },
-                onUnauthenticated = { /* Run cleanly in direct no-signup guest/local mode */ },
+                onAuthSuccess = { },
+                onUnauthenticated = { },
                 scope = scope
             )
         }
@@ -130,7 +135,7 @@ private fun HostScreenContent(
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { /* Foreground service continues even if notification is dismissed */ }
+    ) { }
 
     fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -144,29 +149,131 @@ private fun HostScreenContent(
         }
     }
 
-    SrTermHostScreen(
-        uiState = uiState,
-        onStartClick = {
-            ensureNotificationPermission()
-            vm.onStartClicked()
-        },
-        onStopClick = vm::onStopClicked,
-        onRestartClick = {
-            ensureNotificationPermission()
-            vm.onRestartClicked()
-        },
-        onCommandInputChange = vm::onCommandInputChange,
-        onSendCommand = vm::submitCommand,
-        onWizardOptionSelected = vm::onWizardOptionSelected,
-        onOpenSettings = vm::openSettings,
-        onOpenLicenseDialog = vm::openLicenseDialog,
-        onOpenHud = vm::openHud
-    )
+    if (uiState.showAdminPanelDialog) {
+        AdminControlCenterScreen(
+            issuedKeys = uiState.allAdminKeys,
+            vaultModules = uiState.vaultModules,
+            requirements = uiState.requirements,
+            policy = uiState.adminPolicy,
+            liveDevices = uiState.liveDevices,
+            blockedDevices = uiState.blockedDevices,
+            tamperAlerts = uiState.tamperAlerts,
+            isBotRunning = uiState.isTgBotRunning,
+            tgFailoverStatus = uiState.tgFailoverStatus,
+            adminStatusMessage = uiState.adminFileStatusMessage,
+            latestGeneratedKey = uiState.latestGeneratedKey,
+            cloudAccountLabel = currentUser?.let { it.email ?: it.uid.take(10) },
+            isCloudSignedIn = currentUser != null,
+            isRtdbConnected = uiState.isRtdbConnected,
+            nowMs = uiState.nowMs,
+            onRefreshCloud = vm::refreshAdminCloudData,
+            onSignOutAdmin = vm::signOutAdmin,
+            onBackToConsole = vm::dismissAdminPanel,
+            onPolicyChanged = vm::updateAdminPolicy,
+            onGenerateKey = vm::generateAdminLicenseKey,
+            onResetKey = vm::resetAdminKey,
+            onToggleRevoke = vm::toggleRevokeKey,
+            onToggleKeyResettable = vm::toggleKeyResettable,
+            onDeleteKey = vm::deleteAdminKey,
+            onVerifyAndSaveBotToken = vm::verifyAndSaveBotToken,
+            onToggleBotRunning = { enable ->
+                if (enable) ensureNotificationPermission()
+                vm.toggleTelegramBotRunning(enable)
+            },
+            onQuickGenerateAndSendBotKey = vm::quickGenerateAndSendBotKey,
+            onAddBotAdminChatId = vm::addBotAdminChatId,
+            onRemoveBotAdminChatId = vm::removeBotAdminChatId,
+            onSendBotAdminPanel = vm::sendBotAdminPanel,
+            onPostFreeDrop = vm::postFreeDrop,
+            onUpdateVipBanner = vm::updateVipBanner,
+            onUploadZip = vm::importAdminZipArchive,
+            onUploadFile = vm::importAdminSingleFile,
+            onAddCustomRequirement = vm::addCustomRequirement,
+            onRemoveRequirement = vm::removeCustomRequirement,
+            onReadModuleCode = vm::readAdminModuleCode,
+            onSaveModuleCode = vm::saveAdminModuleCode,
+            onDeleteModule = vm::deleteAdminModule,
+            onRunModule = { name ->
+                ensureNotificationPermission()
+                vm.runAdminModule(name)
+            },
+            onRestoreDefaultFiles = vm::restoreDefaultVaultFiles,
+            onReSealVault = vm::reSealVault,
+            onToggleBlockDevice = vm::toggleBlockDevice,
+            onMarkAlertsRead = vm::markAlertsRead,
+            onClearAlerts = vm::clearAlerts,
+            onConnectGoogle = {
+                onGoogleSignInClicked(
+                    context = activity,
+                    credentialManager = credentialManager,
+                    onAuthSuccess = {
+                        vm.appendLog("☁ Firebase Cloud Sync connected.", LogSeverity.SUCCESS)
+                        Toast.makeText(activity, "Firebase Cloud Sync connected", Toast.LENGTH_SHORT).show()
+                    },
+                    onAuthError = { msg ->
+                        vm.appendLog("⚠️ Google Cloud Sync: $msg", LogSeverity.WARNING)
+                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    },
+                    scope = scope
+                )
+            },
+            onSignOutGoogle = {
+                signOutFromGoogle(
+                    credentialManager = credentialManager,
+                    scope = scope,
+                    onSignOutComplete = {
+                        vm.appendLog("☁ Switched to Local Storage Mode.", LogSeverity.INFO)
+                    }
+                )
+            }
+        )
+        return
+    }
+
+    when (uiState.entryStage) {
+        AppEntryStage.SPLASH -> {
+            SrSplashScreen()
+        }
+        AppEntryStage.VIP_GATE -> {
+            VipLicenseGateScreen(
+                deviceShieldId = uiState.deviceShieldId,
+                policy = uiState.adminPolicy,
+                errorMessage = uiState.licenseError,
+                isSyncing = uiState.isSyncingStatus,
+                isDeviceBlocked = uiState.isDeviceBlocked,
+                onActivateKey = vm::onVipGateActivateInput,
+                onContinueFreeConsole = vm::continueFreeToConsole,
+                onSyncStatus = vm::syncCloudStatus
+            )
+        }
+        AppEntryStage.CONSOLE -> {
+            SrTermHostScreen(
+                uiState = uiState,
+                onStartClick = {
+                    ensureNotificationPermission()
+                    vm.onStartClicked()
+                },
+                onStopClick = vm::onStopClicked,
+                onRestartClick = {
+                    ensureNotificationPermission()
+                    vm.onRestartClicked()
+                },
+                onCommandInputChange = vm::onCommandInputChange,
+                onSendCommand = vm::submitCommand,
+                onWizardOptionSelected = vm::onWizardOptionSelected,
+                onQuickMacroSelected = vm::executeQuickMacro,
+                onOpenSettings = vm::openSettings,
+                onOpenAdminCenter = vm::openAdminCenterDirectly,
+                onOpenLicenseDialog = vm::openLicenseDialog,
+                onOpenHud = vm::openHud
+            )
+        }
+    }
 
     if (uiState.showLicenseDialog) {
         LicenseVerificationDialog(
             activeLicense = uiState.activeLicense,
-            currentDeviceId = uiState.currentDeviceId,
+            currentDeviceId = uiState.deviceShieldId.ifBlank { uiState.currentDeviceId },
             nowMs = uiState.nowMs,
             errorMessage = uiState.licenseError,
             onVerify = { enteredKey -> vm.verifyLicenseKey(enteredKey) },
@@ -193,59 +300,10 @@ private fun HostScreenContent(
         )
     }
 
-    if (uiState.showAdminPanelDialog) {
-        AdminPanelDialog(
-            issuedKeys = uiState.allAdminKeys,
-            vaultModules = uiState.vaultModules,
-            adminFileStatusMessage = uiState.adminFileStatusMessage,
-            cloudAccountLabel = currentUser?.let { it.email ?: it.uid.take(10) },
-            isCloudSignedIn = currentUser != null,
-            currentConfig = uiState.sandboxConfig,
-            nowMs = uiState.nowMs,
-            onGenerateKey = vm::generateAdminLicenseKey,
-            onResetKey = vm::resetAdminKey,
-            onToggleRevoke = vm::toggleRevokeKey,
-            onDeleteKey = vm::deleteAdminKey,
-            onUploadZip = vm::importAdminZipArchive,
-            onUploadFile = vm::importAdminSingleFile,
-            onReadModuleCode = vm::readAdminModuleCode,
-            onSaveModuleCode = vm::saveAdminModuleCode,
-            onDeleteModule = vm::deleteAdminModule,
-            onRunModule = vm::runAdminModule,
-            onRestoreDefaultFiles = vm::restoreDefaultVaultFiles,
-            onSaveMaintenanceSettings = vm::saveMaintenanceSettings,
-            onConnectGoogle = {
-                onGoogleSignInClicked(
-                    context = activity,
-                    credentialManager = credentialManager,
-                    onAuthSuccess = {
-                        vm.appendLog("☁ Firebase Cloud Sync connected.", LogSeverity.SUCCESS)
-                        Toast.makeText(activity, "Firebase Cloud Sync connected", Toast.LENGTH_SHORT).show()
-                    },
-                    onAuthError = { msg ->
-                        vm.appendLog("⚠️ Google Cloud Sync: $msg", LogSeverity.WARNING)
-                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
-                    },
-                    scope = scope
-                )
-            },
-            onSignOut = {
-                signOutFromGoogle(
-                    credentialManager = credentialManager,
-                    scope = scope,
-                    onSignOutComplete = {
-                        vm.appendLog("☁ Switched to Local Storage Mode.", LogSeverity.INFO)
-                    }
-                )
-            },
-            onDismiss = vm::dismissAdminPanel
-        )
-    }
-
     if (uiState.showMaintenanceDialog) {
         MaintenanceNoticeDialog(
-            message = uiState.sandboxConfig.maintenanceMessage,
-            telegramUrl = uiState.sandboxConfig.telegramChannelUrl,
+            message = uiState.adminPolicy.maintenanceMessage,
+            telegramUrl = uiState.adminPolicy.telegramChannelUrl,
             onDismiss = vm::dismissMaintenanceDialog
         )
     }

@@ -135,7 +135,7 @@ class BotRunnerService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("SR TermHost Active")
+            .setContentTitle("SR GAMER OWNER Active")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
