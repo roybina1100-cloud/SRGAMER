@@ -22,7 +22,7 @@ data class SandboxConfig(
     val botCount: Int = 8,
     val guildId: String = "3057112074",
     val autoFallback: Boolean = true,
-    val proxyMode: String = "AUTO",
+    val proxyMode: String = "DIRECT",
     val customProxy: String = "",
     val maintenanceEnabled: Boolean = false,
     val telegramChannelUrl: String = "",
@@ -77,7 +77,7 @@ class AppPreferences(private val context: Context) {
             botCount = (prefs[Keys.BOT_COUNT] ?: 8).coerceIn(1, 25),
             guildId = prefs[Keys.GUILD_ID] ?: "3057112074",
             autoFallback = prefs[Keys.AUTO_FALLBACK] ?: true,
-            proxyMode = prefs[Keys.PROXY_MODE] ?: "AUTO",
+            proxyMode = prefs[Keys.PROXY_MODE] ?: "DIRECT",
             customProxy = prefs[Keys.CUSTOM_PROXY] ?: "",
             maintenanceEnabled = prefs[Keys.MAINTENANCE_ENABLED] ?: false,
             telegramChannelUrl = prefs[Keys.TELEGRAM_CHANNEL_URL] ?: "",
@@ -127,7 +127,7 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.BOT_COUNT] = config.botCount.coerceIn(1, 25)
             prefs[Keys.GUILD_ID] = config.guildId.trim().ifBlank { "3057112074" }
             prefs[Keys.AUTO_FALLBACK] = config.autoFallback
-            prefs[Keys.PROXY_MODE] = config.proxyMode.uppercase().ifBlank { "AUTO" }
+            prefs[Keys.PROXY_MODE] = config.proxyMode.uppercase().ifBlank { "DIRECT" }
             prefs[Keys.CUSTOM_PROXY] = config.customProxy.trim()
             prefs[Keys.MAINTENANCE_ENABLED] = config.maintenanceEnabled
             prefs[Keys.TELEGRAM_CHANNEL_URL] = config.telegramChannelUrl.trim()

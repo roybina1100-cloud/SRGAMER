@@ -5,11 +5,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.Proxy
 
 data class VaultRuntimeOverrides(
     val releaseVersion: String = "OB55",
-    val gameVersion: String = "1.132.21",
+    val gameVersion: String = "1.134.14",
     val gameVersionCode: String = "2019121229",
     val unityVersion: String = "2018.4.12f1",
     val urlGuestRegister: String = "https://100067.connect.garena.com/api/v2/oauth/guest:register",
@@ -19,15 +18,15 @@ data class VaultRuntimeOverrides(
     val urlMajorRegister: String = "https://loginbp.ppmainecoonghj.com/MajorRegister",
     val urlGetLoginData: String = "https://clientbp.ppmainecoonghj.com/GetLoginData",
     val urlJoinClan: String = "https://clientbp.ppmainecoonghj.com/RequestJoinClan",
-    val defaultBio: String = "TELEGRAM @srgamerpro join for guild Glory",
+    val clanJoinApiUrl: String = "https://ariyan-join-a9x.vercel.app/join",
+    val defaultBio: String = "SR telegram \nJoin for free files \n@srgamerpro",
     val clanIdOverride: String = "",
     val nickPrefix: String = "SR",
     val defaultRegionOverride: String = "",
     val defaultBotCountOverride: Int = 0,
     val brModeId: Int = 1,
     val brMapId: Int = 1,
-    val startMatchIntervalMs: Long = 3000L,
-    val customProxies: List<String> = emptyList(),
+    val startMatchIntervalMs: Long = 2200L,
     val extraScriptUrls: List<String> = emptyList(),
     val activeModules: List<String> = emptyList(),
     // Anti-ban & bypass flags from br_engine.py / custom bypass modules
@@ -41,19 +40,22 @@ data class VaultRuntimeOverrides(
     val pingIntervalMs: Long = 20_000L,
     val antiAfkMinMs: Long = 1800L,
     val antiAfkMaxMs: Long = 3500L,
-    // Homor RUDP & role bypass flags from homor_rudp.py
+    // Account post-registration setup & Homor RUDP role bypass flags from main.py / homor_rudp.py
     val enableHomorSkill: Boolean = true,
+    val enableAutoBanner: Boolean = true,
+    val enableAutoBio: Boolean = true,
     val homorSkillId: Int = GarenaPacketCodec.SKILL_HOMOR,
-    // Header & cookie overrides from bypass modules
+    // Header & cookie overrides from bypass modules / main.py
     val customCookie: String = "",
     val customUserAgent: String = "",
-    val customXGaSv: String = ""
+    val customXGaSv: String = "",
+    val matchIdleTimeoutMs: Long = 120_000L,
+    val newMatchDelayMs: Long = 2_000L
 )
 
 /**
  * Parses and executes Admin-uploaded or bundled Python/config vault modules strictly in memory.
- * Supports recursive sub-module invocation (import / from / exec / runpy / subprocess) with cycle guard.
- * Never writes decrypted module source onto disk or external storage.
+ * Guarantees single-run module deduplication so main.py and guest generation never execute twice.
  */
 object VaultScriptRuntime {
 
@@ -62,7 +64,6 @@ object VaultScriptRuntime {
     private val boolAssignRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*(True|False|true|false)\b""")
     private val printRegex = Regex("""^\s*print\((.+)\)\s*$""")
     private val urlRegex = Regex("""https?://[^\s"'`<>)}\]]+""")
-    private val proxyEndpointRegex = Regex("""(?<!\d)(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})(?!\d)""")
 
     private val importStatementRegex = Regex("""^\s*import\s+(.+)""")
     private val fromImportRegex = Regex("""^\s*from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b""")
@@ -72,9 +73,12 @@ object VaultScriptRuntime {
     private val fileRefRegex = Regex("""["']([A-Za-z0-9_.-]+\.(?:py|json|txt|cfg|ini))["']""")
     private val userAgentQuoteRegex = Regex("""["'](GarenaMSDK/[^"']+)["']""")
 
-    fun parseOverridesFromSources(sources: Map<String, String>): VaultRuntimeOverrides {
+    fun parseOverridesFromSources(
+        sources: Map<String, String>,
+        modifiedNames: Set<String> = emptySet()
+    ): VaultRuntimeOverrides {
         var releaseVersion = "OB55"
-        var gameVersion = "1.132.21"
+        var gameVersion = "1.134.14"
         var gameVersionCode = "2019121229"
         var unityVersion = "2018.4.12f1"
         var urlGuestRegister = "https://100067.connect.garena.com/api/v2/oauth/guest:register"
@@ -84,14 +88,15 @@ object VaultScriptRuntime {
         var urlMajorRegister = "https://loginbp.ppmainecoonghj.com/MajorRegister"
         var urlGetLoginData = "https://clientbp.ppmainecoonghj.com/GetLoginData"
         var urlJoinClan = "https://clientbp.ppmainecoonghj.com/RequestJoinClan"
-        var defaultBio = "TELEGRAM @srgamerpro join for guild Glory"
+        var clanJoinApiUrl = "https://ariyan-join-a9x.vercel.app/join"
+        var defaultBio = "SR telegram \nJoin for free files \n@srgamerpro"
         var clanIdOverride = ""
         var nickPrefix = "SR"
         var defaultRegionOverride = ""
         var defaultBotCountOverride = 0
         var brModeId = 1
         var brMapId = 1
-        var startMatchIntervalMs = 3000L
+        var startMatchIntervalMs = 2200L
         var safePlayMode = true
         var bypassTimingJitter = true
         var bypassPacketJitter = true
@@ -103,19 +108,41 @@ object VaultScriptRuntime {
         var antiAfkMinMs = 1800L
         var antiAfkMaxMs = 3500L
         var enableHomorSkill = true
+        var enableAutoBanner = true
+        var enableAutoBio = true
         var homorSkillId = GarenaPacketCodec.SKILL_HOMOR
         var customCookie = ""
         var customUserAgent = ""
         var customXGaSv = ""
-        val customProxies = linkedSetOf<String>()
+        var matchIdleTimeoutMs = 120_000L
+        var newMatchDelayMs = 2_000L
         val extraUrls = linkedSetOf<String>()
+        val hasMainScript = sources.keys.any { it.equals("main.py", ignoreCase = true) }
 
-        for ((name, content) in sources) {
+        // Deterministic priority: bundled helpers -> homor/br_engine -> main.py -> custom/modified bypass scripts LAST
+        val orderedEntries = sources.entries.sortedBy { (rawName, _) ->
+            val lower = rawName.lowercase()
+            val isCustomOrModified = rawName in modifiedNames ||
+                lower !in BUNDLED_SYSTEM_SCRIPTS ||
+                lower.contains("bypass")
+            when {
+                isCustomOrModified && lower != "main.py" -> 4
+                lower == "main.py" -> 3
+                lower == "br_engine.py" || lower == "homor_rudp.py" -> 2
+                else -> 1
+            }
+        }
+
+        for ((name, content) in orderedEntries) {
             if (!name.endsWith(".py", true) && !name.endsWith(".cfg", true) &&
                 !name.endsWith(".ini", true) && !name.endsWith(".txt", true)
             ) {
                 continue
             }
+            val lowerName = name.lowercase()
+            val isCustomOrModified = name in modifiedNames ||
+                lowerName !in BUNDLED_SYSTEM_SCRIPTS ||
+                lowerName.contains("bypass")
 
             content.lineSequence().forEach { line ->
                 val clean = line.substringBefore("#").trim()
@@ -126,20 +153,22 @@ object VaultScriptRuntime {
                     val key = boolMatch.groupValues[1].uppercase()
                     val flag = boolMatch.groupValues[2].equals("true", ignoreCase = true)
                     when (key) {
-                        "SAFE_PLAY_MODE", "BYPASS_ENABLED", "ANTI_BAN_MODE" -> safePlayMode = flag
+                        "SAFE_PLAY_MODE", "BYPASS_ENABLED", "ANTI_BAN_MODE", "BYPASS_MODE" -> safePlayMode = flag
                         "BYPASS_TIMING_JITTER" -> bypassTimingJitter = flag
                         "BYPASS_PACKET_JITTER" -> bypassPacketJitter = flag
                         "BYPASS_HELLO_DELAY" -> bypassHelloDelay = flag
                         "BYPASS_KA_JITTER" -> bypassKaJitter = flag
                         "ENABLE_HTTP_PING", "HTTP_PING" -> enableHttpPing = flag
-                        "ENABLE_HOMOR_SKILL", "HOMOR_ENABLED", "USE_HOMOR" -> enableHomorSkill = flag
+                        "ENABLE_HOMOR_SKILL", "HOMOR_ENABLED", "USE_HOMOR", "AUTO_HOMOR" -> enableHomorSkill = flag
+                        "ENABLE_AUTO_BANNER", "AUTO_BANNER", "_MINI_AUTO_BANNER" -> enableAutoBanner = flag
+                        "ENABLE_AUTO_BIO", "AUTO_BIO", "_MINI_AUTO_BIO" -> enableAutoBio = flag
                     }
                 }
 
                 val strMatch = stringAssignRegex.find(clean)
                 if (strMatch != null) {
                     val key = strMatch.groupValues[1].uppercase()
-                    val value = strMatch.groupValues[2].trim()
+                    val value = strMatch.groupValues[2].trim().replace("\\n", "\n")
                     when (key) {
                         "RELEASE_VERSION", "RELEASE_VER", "GEN_RELEASEVER" -> releaseVersion = value
                         "GAME_VERSION", "GEN_GAMEVER" -> gameVersion = value
@@ -152,13 +181,21 @@ object VaultScriptRuntime {
                         "URL_MAJOR_REGISTER" -> if (value.startsWith("http")) urlMajorRegister = value
                         "URL_GETLOGIN_IND", "URL_GET_LOGIN_DATA" -> if (value.startsWith("http")) urlGetLoginData = value
                         "URL_JOIN_CLAN" -> if (value.startsWith("http")) urlJoinClan = value
+                        "_MINI_CLAN_JOIN_API", "CLAN_JOIN_API", "URL_CLAN_JOIN_API" -> {
+                            if (value.startsWith("http")) clanJoinApiUrl = value
+                        }
                         "PING_URL" -> if (value.startsWith("http")) pingUrl = value
-                        "DEFAULT_BIO", "BIO" -> defaultBio = value
+                        "DEFAULT_BIO", "BIO", "_MINI_AUTO_BIO" -> defaultBio = value
                         "CLAN_ID", "GUILD_ID", "AUTO_JOIN_CLAN_ID" -> {
                             if (value.all { it.isDigit() } && value.isNotEmpty()) clanIdOverride = value
                         }
-                        "PREFIX", "NICK_PREFIX", "GEN_NAME_PREFIX" -> {
+                        "PREFIX", "NICK_PREFIX" -> {
                             nickPrefix = value.trimEnd('_').ifBlank { "SR" }
+                        }
+                        "GEN_NAME_PREFIX" -> {
+                            if (isCustomOrModified || !hasMainScript) {
+                                nickPrefix = value.trimEnd('_').ifBlank { "SR" }
+                            }
                         }
                         "REGION", "SERVER_REGION", "DEFAULT_REGION" -> {
                             val norm = when (value.uppercase()) {
@@ -168,14 +205,15 @@ object VaultScriptRuntime {
                             }
                             if (norm.isNotEmpty()) defaultRegionOverride = norm
                         }
-                        "PROXY", "PROXY_URL", "CUSTOM_PROXY" -> customProxies += value
-                        "GEN_SHAREDCOOKIE", "COOKIE", "DATADOME_COOKIE", "BYPASS_COOKIE" -> customCookie = value
+                        "_MINI_COOKIE", "GEN_SHAREDCOOKIE", "COOKIE", "DATADOME_COOKIE", "BYPASS_COOKIE" -> {
+                            customCookie = value
+                        }
                         "USER_AGENT", "UA", "CUSTOM_USER_AGENT" -> customUserAgent = value
                         "X_GA_SV", "GA_SV" -> customXGaSv = value
                     }
                 }
 
-                if (customUserAgent.isBlank() && name !in BUNDLED_SYSTEM_SCRIPTS) {
+                if (customUserAgent.isBlank() && isCustomOrModified) {
                     userAgentQuoteRegex.find(clean)?.let { uaMatch ->
                         customUserAgent = uaMatch.groupValues[1]
                     }
@@ -199,7 +237,7 @@ object VaultScriptRuntime {
                         "BR_MODE_ID" -> brModeId = rawNum.toDoubleOrNull()?.toInt()?.coerceAtLeast(1) ?: brModeId
                         "BR_MAP_ID" -> brMapId = rawNum.toDoubleOrNull()?.toInt()?.coerceAtLeast(1) ?: brMapId
                         "START_MATCH_INTERVAL" -> {
-                            val sec = rawNum.toDoubleOrNull() ?: 3.0
+                            val sec = rawNum.toDoubleOrNull() ?: 2.2
                             startMatchIntervalMs = (sec * 1000.0).toLong().coerceIn(800L, 15000L)
                         }
                         "PING_INTERVAL" -> {
@@ -214,22 +252,21 @@ object VaultScriptRuntime {
                             val sec = rawNum.toDoubleOrNull() ?: 3.5
                             antiAfkMaxMs = (sec * 1000.0).toLong().coerceIn(600L, 20_000L)
                         }
-                        "SKILL_HOMOR", "HOMOR_SKILL_ID" -> {
+                        "_MINI_SKILL_HOMOR", "SKILL_HOMOR", "HOMOR_SKILL_ID" -> {
                             homorSkillId = rawNum.toDoubleOrNull()?.toInt()?.coerceAtLeast(1) ?: homorSkillId
+                        }
+                        "MATCH_IDLE_TIMEOUT" -> {
+                            val sec = rawNum.toDoubleOrNull() ?: 120.0
+                            matchIdleTimeoutMs = (sec * 1000.0).toLong().coerceIn(30_000L, 600_000L)
+                        }
+                        "NEW_MATCH_DELAY" -> {
+                            val sec = rawNum.toDoubleOrNull() ?: 2.0
+                            newMatchDelayMs = (sec * 1000.0).toLong().coerceIn(500L, 15_000L)
                         }
                     }
                 }
 
-                val isProxyLine = clean.contains("PROXY", ignoreCase = true) ||
-                    name.contains("proxy", ignoreCase = true) ||
-                    (name.endsWith(".txt", true) && clean.matches(Regex("""^((?:https?|socks[45]?)://)?[^\s:]+:\d{2,5}$""")))
-                if (isProxyLine) {
-                    proxyEndpointRegex.findAll(clean).forEach { m ->
-                        customProxies += m.groupValues[1]
-                    }
-                }
-
-                if (name !in BUNDLED_SYSTEM_SCRIPTS) {
+                if (isCustomOrModified) {
                     urlRegex.findAll(clean).forEach { m ->
                         val url = m.value.trimEnd(',', ';', '.', '"', '\'')
                         if (url.startsWith("http")) extraUrls += url
@@ -252,6 +289,7 @@ object VaultScriptRuntime {
             urlMajorRegister = urlMajorRegister,
             urlGetLoginData = urlGetLoginData,
             urlJoinClan = urlJoinClan,
+            clanJoinApiUrl = clanJoinApiUrl,
             defaultBio = defaultBio,
             clanIdOverride = clanIdOverride,
             nickPrefix = nickPrefix,
@@ -260,7 +298,6 @@ object VaultScriptRuntime {
             brModeId = brModeId,
             brMapId = brMapId,
             startMatchIntervalMs = startMatchIntervalMs,
-            customProxies = customProxies.toList(),
             extraScriptUrls = extraUrls.toList(),
             activeModules = sources.keys.sorted(),
             safePlayMode = safePlayMode,
@@ -274,10 +311,14 @@ object VaultScriptRuntime {
             antiAfkMinMs = antiAfkMinMs,
             antiAfkMaxMs = safeAntiAfkMax,
             enableHomorSkill = enableHomorSkill,
+            enableAutoBanner = enableAutoBanner,
+            enableAutoBio = enableAutoBio,
             homorSkillId = homorSkillId,
             customCookie = customCookie,
             customUserAgent = customUserAgent,
-            customXGaSv = customXGaSv
+            customXGaSv = customXGaSv,
+            matchIdleTimeoutMs = matchIdleTimeoutMs,
+            newMatchDelayMs = newMatchDelayMs
         )
     }
 
@@ -353,6 +394,8 @@ object VaultScriptRuntime {
             (all + extraNames).distinct()
         }.getOrDefault(provisioner.expectedAssetFiles)
 
+        val modified = runCatching { provisioner.listModifiedNamesSync() }.getOrDefault(emptySet())
+
         for (fileName in manifestModules) {
             if (fileName.endsWith(".py", true) || fileName.endsWith(".cfg", true) ||
                 fileName.endsWith(".ini", true) || fileName.endsWith(".txt", true)
@@ -362,142 +405,122 @@ object VaultScriptRuntime {
                 }
             }
         }
-        return parseOverridesFromSources(loaded)
-    }
-
-    fun executeVaultModulePreview(
-        provisioner: WorkspaceProvisioner,
-        fileName: String,
-        onLog: (String, LogSeverity) -> Unit
-    ) {
-        val cleanName = fileName.trim()
-        val content = provisioner.readWorkspaceFile(cleanName)
-        if (content == null) {
-            onLog("⚠️ Vault script '$cleanName' not found; executing primary engine.", LogSeverity.WARNING)
-            return
-        }
-        val lines = content.lines().size
-        onLog("🐍 Executing encrypted module '$cleanName' ($lines lines) in isolated runtime...", LogSeverity.ACCENT)
-        val overrides = parseOverridesFromSources(mapOf(cleanName to content))
-        onLog(
-            "⚙ [$cleanName] VER=${overrides.releaseVersion} (${overrides.gameVersion}) • PREFIX=${overrides.nickPrefix} • SAFE_PLAY=${overrides.safePlayMode} • HOMOR=${overrides.enableHomorSkill}",
-            LogSeverity.INFO
-        )
+        return parseOverridesFromSources(loaded, modifiedNames = modified)
     }
 
     /**
-     * Executes the primary entry script, all its recursively imported/invoked sub-scripts,
-     * and any Admin-uploaded/modified custom bypass or proxy configs before starting the session loop.
+     * Executes the primary entry script (e.g. main.py) ONCE, resolves its dependencies & bypass
+     * scripts (auto_deps.py, homor_rudp.py, br_engine.py, custom bypass modules) strictly once
+     * (case-insensitive deduplication), and NEVER runs duplicate guest generation here.
+     * Guest generation or loading happens strictly once in GarenaAccountEngine.runAutomationSession.
      */
     suspend fun executeAutomationStartupChain(
         provisioner: WorkspaceProvisioner,
-        proxyManager: ProxyManager,
         httpClient: OkHttpClient,
         garenaEngine: GarenaAccountEngine?,
         config: SandboxConfig,
         entryScriptName: String?,
-        allowSubModuleExecution: Boolean = false,
-        onLog: (String, LogSeverity) -> Unit,
-        onProxyStatus: ((String) -> Unit)? = null
-    ) {
+        onLog: (String, LogSeverity) -> Unit
+    ): VaultRuntimeOverrides {
         val visited = mutableSetOf<String>()
         val entry = entryScriptName?.trim()?.takeIf { it.isNotBlank() } ?: "main.py"
         val modules = provisioner.listVaultModules()
         val availableNames = modules.map { it.fileName }
+        val resolvedEntry = availableNames.firstOrNull { it.equals(entry, ignoreCase = true) } ?: entry
 
-        // 1. Run core dependency & anti-ban bypass foundation scripts first if present
+        // 1. Run core dependency & anti-ban bypass foundation scripts once
         val coreChain = listOf("auto_deps.py", "homor_rudp.py", "br_engine.py")
-            .filter { candidate -> availableNames.any { it.equals(candidate, ignoreCase = true) } }
+            .mapNotNull { candidate -> availableNames.firstOrNull { it.equals(candidate, ignoreCase = true) } }
 
         for (mod in coreChain) {
-            if (mod !in visited) {
+            if (mod.lowercase() !in visited) {
                 executeVaultModule(
                     provisioner = provisioner,
                     fileName = mod,
-                    proxyManager = proxyManager,
                     httpClient = httpClient,
                     garenaEngine = garenaEngine,
                     config = config,
                     onLog = onLog,
-                    onProxyStatus = onProxyStatus,
                     visited = visited,
                     depth = 0,
-                    allowSubModuleExecution = allowSubModuleExecution
+                    executeGuestBatchInChain = false,
+                    executeHomorNetworkSync = false
                 )
             }
         }
 
-        // 2. Execute the entry script (e.g. main.py) AND all its recursively referenced sub-scripts
-        if (entry in availableNames && entry !in visited) {
+        // 2. Execute the entry script (e.g. main.py) ONCE (without triggering duplicate guest batch)
+        if (availableNames.any { it.equals(resolvedEntry, ignoreCase = true) } && resolvedEntry.lowercase() !in visited) {
             executeVaultModule(
                 provisioner = provisioner,
-                fileName = entry,
-                proxyManager = proxyManager,
+                fileName = resolvedEntry,
                 httpClient = httpClient,
                 garenaEngine = garenaEngine,
                 config = config,
                 onLog = onLog,
-                onProxyStatus = onProxyStatus,
                 visited = visited,
                 depth = 0,
-                allowSubModuleExecution = allowSubModuleExecution
+                executeGuestBatchInChain = false,
+                executeHomorNetworkSync = false
             )
         }
 
-        // 3. Execute any Admin-uploaded/modified custom bypass/proxy/script modules
+        // 3. Execute any Admin-uploaded or modified custom bypass/config modules ONCE
         val customAdminScripts = modules.filter { mod ->
             val lower = mod.fileName.lowercase()
             val isExecutable = lower.endsWith(".py") || lower.endsWith(".cfg") ||
                 lower.endsWith(".ini") || lower.endsWith(".txt")
             isExecutable &&
                 (mod.isModified || !mod.isBundled) &&
-                mod.fileName !in visited &&
-                !mod.fileName.equals("requirements.txt", ignoreCase = true)
+                lower !in visited &&
+                lower != "requirements.txt" &&
+                lower != "guest_generator.py"
         }
         if (customAdminScripts.isNotEmpty()) {
             onLog(
-                "🛡️ Executing ${customAdminScripts.size} custom/bypass module(s): ${customAdminScripts.joinToString { it.fileName }}",
+                "🛡️ Applying ${customAdminScripts.size} custom/bypass module(s): ${customAdminScripts.joinToString { it.fileName }}",
                 LogSeverity.ACCENT
             )
             for (mod in customAdminScripts) {
-                if (mod.fileName !in visited) {
+                if (mod.fileName.lowercase() !in visited) {
                     executeVaultModule(
                         provisioner = provisioner,
                         fileName = mod.fileName,
-                        proxyManager = proxyManager,
                         httpClient = httpClient,
                         garenaEngine = garenaEngine,
                         config = config,
                         onLog = onLog,
-                        onProxyStatus = onProxyStatus,
                         visited = visited,
                         depth = 0,
-                        allowSubModuleExecution = allowSubModuleExecution
+                        executeGuestBatchInChain = false,
+                        executeHomorNetworkSync = false
                     )
                 }
             }
         }
+
+        return parseVaultOverrides(provisioner)
     }
 
     suspend fun executeVaultModule(
         provisioner: WorkspaceProvisioner,
         fileName: String,
-        proxyManager: ProxyManager,
         httpClient: OkHttpClient,
         garenaEngine: GarenaAccountEngine? = null,
         config: SandboxConfig = SandboxConfig(),
         onLog: (String, LogSeverity) -> Unit,
-        onProxyStatus: ((String) -> Unit)? = null,
         visited: MutableSet<String> = mutableSetOf(),
         depth: Int = 0,
-        allowSubModuleExecution: Boolean = true
+        executeGuestBatchInChain: Boolean = true,
+        executeHomorNetworkSync: Boolean = true
     ): Boolean {
         val cleanName = fileName.trim()
-        if (cleanName.isBlank() || cleanName in visited || depth > 4) {
-            return cleanName in visited
+        val normalizedKey = cleanName.lowercase()
+        if (cleanName.isBlank() || normalizedKey in visited || depth > 4) {
+            return normalizedKey in visited
         }
         val content = provisioner.readWorkspaceFile(cleanName) ?: return false
-        visited += cleanName
+        visited += normalizedKey
 
         val indent = if (depth > 0) "  ↳ " else "▶ "
         onLog("${indent}Running encrypted vault file '$cleanName' (${content.length} chars)...", LogSeverity.ACCENT)
@@ -506,37 +529,41 @@ object VaultScriptRuntime {
             return runJsonModule(cleanName, content, onLog)
         }
 
-        // Recursively execute any vault sub-files referenced via import / exec / subprocess
+        // Resolve sub-files referenced via import / exec / subprocess (single-visit deduplicated)
         val knownFiles = provisioner.listAllKnownNamesSync()
         val referencedSubs = extractReferencedVaultFiles(content, knownFiles, cleanName)
         if (referencedSubs.isNotEmpty() && depth == 0) {
-            val unvisitedSubs = referencedSubs.filter { it !in visited && !it.endsWith(".json", true) }
+            val unvisitedSubs = referencedSubs.filter {
+                val lowerSub = it.lowercase()
+                lowerSub !in visited &&
+                    !lowerSub.endsWith(".json") &&
+                    (executeGuestBatchInChain || lowerSub != "guest_generator.py")
+            }
             if (unvisitedSubs.isNotEmpty()) {
                 onLog("🔗 [$cleanName] Resolving ${unvisitedSubs.size} sub-module(s): ${unvisitedSubs.joinToString()}", LogSeverity.INFO)
                 for (subFile in unvisitedSubs) {
                     executeVaultModule(
                         provisioner = provisioner,
                         fileName = subFile,
-                        proxyManager = proxyManager,
                         httpClient = httpClient,
                         garenaEngine = garenaEngine,
                         config = config,
                         onLog = onLog,
-                        onProxyStatus = onProxyStatus,
                         visited = visited,
                         depth = depth + 1,
-                        allowSubModuleExecution = allowSubModuleExecution
+                        executeGuestBatchInChain = executeGuestBatchInChain,
+                        executeHomorNetworkSync = executeHomorNetworkSync
                     )
                 }
             }
         }
 
-        val fileOverrides = parseOverridesFromSources(mapOf(cleanName to content))
+        val modified = runCatching { provisioner.listModifiedNamesSync() }.getOrDefault(emptySet())
+        val fileOverrides = parseOverridesFromSources(mapOf(cleanName to content), modifiedNames = modified)
         val vaultOverrides = parseVaultOverrides(provisioner)
 
         val vars = linkedMapOf<String, String>()
         val urls = linkedSetOf<String>()
-        val endpoints = linkedSetOf<String>()
         var printedCount = 0
 
         content.lineSequence().forEach { raw ->
@@ -558,9 +585,6 @@ object VaultScriptRuntime {
                     urls += foundUrl
                 }
             }
-            proxyEndpointRegex.findAll(line).forEach { m ->
-                endpoints += m.groupValues[1]
-            }
 
             if (printedCount < 8) {
                 printRegex.find(line)?.let { pm ->
@@ -577,7 +601,7 @@ object VaultScriptRuntime {
                         }
                         expanded
                     }
-                    if (rendered.isNotBlank()) {
+                    if (rendered.isNotBlank() && !rendered.contains("{") && !rendered.contains("N.")) {
                         onLog("  [py] $rendered", LogSeverity.INFO)
                         printedCount++
                     }
@@ -590,37 +614,41 @@ object VaultScriptRuntime {
             onLog("⚙ [$cleanName] Parsed ${vars.size} symbol(s): $summary", LogSeverity.SUCCESS)
         }
 
-        // 1. Dependency / Shim / Protobuf verifier (auto_deps.py, requirements.txt, *_pb2.py)
+        // 1. Dependency / Shim / Protobuf verifier
         val isAutoDepsOrProto = cleanName.equals("auto_deps.py", ignoreCase = true) ||
             cleanName.equals("requirements.txt", ignoreCase = true) ||
             cleanName.endsWith("_pb2.py", ignoreCase = true) ||
             cleanName.equals("message_ids.py", ignoreCase = true) ||
             content.contains("_install_urllib3_fallback")
         if (isAutoDepsOrProto) {
+            val packetOk = verifyPacketBypassSelfTest()
             onLog(
-                "🧩 [$cleanName] Native shims active: AES-128-CBC + TEA-CBC-16 + ProtoWireCodec + OkHttp4 TLS + play_scraper",
-                LogSeverity.SUCCESS
+                if (packetOk) {
+                    "🧩 [$cleanName] Native shims active: AES-128-CBC + TEA-CBC-16 + ProtoWireCodec + Direct TLS"
+                } else {
+                    "⚠️ [$cleanName] Native packet codec self-test failed"
+                },
+                if (packetOk) LogSeverity.SUCCESS else LogSeverity.WARNING
             )
         }
 
-        // 2. Homor RUDP & role bypass module (homor_rudp.py or custom homor/skill script)
+        // 2. Homor RUDP & role bypass module
         val isHomorModule = cleanName.equals("homor_rudp.py", ignoreCase = true) ||
             content.contains("SKILL_HOMOR") ||
             content.contains("GiveAccountNewbieRoles") ||
             content.contains("CMD_USE_ACTIVE_SKILL") ||
             content.contains("tea_encode")
         if (isHomorModule) {
-            val verifiedOk = verifyHomorCryptoSelfTest(fileOverrides.homorSkillId)
+            val verifiedOk = verifyHomorCryptoSelfTest(vaultOverrides.homorSkillId)
             onLog(
                 if (verifiedOk) {
-                    "🛡️ [$cleanName] OICQ TEA-CBC (16-round) + CRC7 + CMD ${GarenaPacketCodec.CMD_USE_ACTIVE_SKILL} (Skill ${fileOverrides.homorSkillId}) verified"
+                    "🛡️ [$cleanName] OICQ TEA-CBC (16-round) + CRC7 + CMD ${GarenaPacketCodec.CMD_USE_ACTIVE_SKILL} (Skill ${vaultOverrides.homorSkillId}) verified"
                 } else {
                     "⚠️ [$cleanName] Homor RUDP self-test failed"
                 },
                 if (verifiedOk) LogSeverity.SUCCESS else LogSeverity.WARNING
             )
-            if (garenaEngine != null && cleanName.equals("homor_rudp.py", ignoreCase = true) && (depth == 0 || allowSubModuleExecution)) {
-                // Hit network role sync when homor_rudp.py runs standalone or via standalone main.py chain
+            if (garenaEngine != null && executeHomorNetworkSync && isHomorModule) {
                 val synced = garenaEngine.executeHomorRoleSyncForVaultAccounts(
                     httpClient = httpClient,
                     overrides = vaultOverrides,
@@ -637,15 +665,18 @@ object VaultScriptRuntime {
             content.contains("BYPASS_TIMING_JITTER") ||
             content.contains("BYPASS_PACKET_JITTER")
         if (isBypassScript) {
+            val effective = if (cleanName.equals("br_engine.py", ignoreCase = true)) vaultOverrides else fileOverrides
             val activeFlags = buildList {
-                if (fileOverrides.safePlayMode) add("SAFE_PLAY")
-                if (fileOverrides.bypassTimingJitter) add("TIMING_JITTER")
-                if (fileOverrides.bypassPacketJitter) add("PACKET_JITTER")
-                if (fileOverrides.bypassKaJitter) add("KA_JITTER")
-                if (fileOverrides.bypassHelloDelay) add("HELLO_DELAY")
-                if (fileOverrides.enableHomorSkill) add("HOMOR_${fileOverrides.homorSkillId}")
-                if (fileOverrides.customCookie.isNotBlank()) add("CUSTOM_COOKIE")
-                if (fileOverrides.customUserAgent.isNotBlank()) add("CUSTOM_UA")
+                if (effective.safePlayMode) add("SAFE_PLAY")
+                if (effective.bypassTimingJitter) add("TIMING_JITTER")
+                if (effective.bypassPacketJitter) add("PACKET_JITTER")
+                if (effective.bypassKaJitter) add("KA_JITTER")
+                if (effective.bypassHelloDelay) add("HELLO_DELAY")
+                if (effective.enableHomorSkill) add("HOMOR_${effective.homorSkillId}")
+                if (effective.enableAutoBanner) add("AUTO_BANNER")
+                if (effective.enableAutoBio) add("AUTO_BIO")
+                if (effective.customCookie.isNotBlank()) add("COOKIE")
+                if (effective.customUserAgent.isNotBlank()) add("CUSTOM_UA")
             }
             onLog(
                 "🛡️ [$cleanName] Bypass engine armed: ${activeFlags.joinToString(" + ").ifEmpty { "STANDARD" }}",
@@ -653,42 +684,29 @@ object VaultScriptRuntime {
             )
         }
 
-        // 4. Guest generator live execution (runs standalone OR when orchestrated by main.py / custom script)
+        // 4. Guest generator live execution: ONLY when run standalone (guest_generator.py),
+        // NEVER during main.py startup chain (which runs once in GarenaAccountEngine.runAutomationSession).
         val isGuestGeneratorScript = cleanName.equals("guest_generator.py", ignoreCase = true) ||
-            (cleanName.endsWith(".py", ignoreCase = true) && (
+            (cleanName.endsWith(".py", ignoreCase = true) && !cleanName.equals("main.py", ignoreCase = true) && (
                 content.contains("guest:register") ||
                     content.contains("AccountGenerator") ||
                     content.contains("generate_batch") ||
                     content.contains("MajorRegister")
                 ))
-        if (isGuestGeneratorScript && garenaEngine != null && (depth == 0 || allowSubModuleExecution)) {
-            val targetRegion = fileOverrides.defaultRegionOverride.ifBlank { config.region.ifBlank { "BD" } }
-            val targetCount = if (fileOverrides.defaultBotCountOverride > 0) {
-                fileOverrides.defaultBotCountOverride
+        if (isGuestGeneratorScript && executeGuestBatchInChain && garenaEngine != null && depth == 0) {
+            val targetRegion = vaultOverrides.defaultRegionOverride.ifBlank { config.region.ifBlank { "BD" } }
+            val targetCount = if (vaultOverrides.defaultBotCountOverride > 0) {
+                vaultOverrides.defaultBotCountOverride
             } else {
                 config.botCount.coerceIn(1, 8)
             }
-            val targetGuild = fileOverrides.clanIdOverride.ifBlank { config.guildId }
-            val mergedOverrides = vaultOverrides.copy(
-                releaseVersion = if (fileOverrides.releaseVersion != "OB55") fileOverrides.releaseVersion else vaultOverrides.releaseVersion,
-                gameVersion = if (fileOverrides.gameVersion != "1.132.21") fileOverrides.gameVersion else vaultOverrides.gameVersion,
-                nickPrefix = if (fileOverrides.nickPrefix != "SR") fileOverrides.nickPrefix else vaultOverrides.nickPrefix,
-                clanIdOverride = fileOverrides.clanIdOverride.ifBlank { vaultOverrides.clanIdOverride },
-                defaultBio = if (fileOverrides.defaultBio != "TELEGRAM @srgamerpro join for guild Glory") fileOverrides.defaultBio else vaultOverrides.defaultBio,
-                customProxies = (fileOverrides.customProxies + vaultOverrides.customProxies).distinct(),
-                customCookie = fileOverrides.customCookie.ifBlank { vaultOverrides.customCookie },
-                customUserAgent = fileOverrides.customUserAgent.ifBlank { vaultOverrides.customUserAgent },
-                customXGaSv = fileOverrides.customXGaSv.ifBlank { vaultOverrides.customXGaSv }
-            )
+            val targetGuild = vaultOverrides.clanIdOverride.ifBlank { config.guildId }
             val created = garenaEngine.generateStandaloneBatch(
                 region = targetRegion,
                 requestedCount = targetCount,
                 guildId = targetGuild,
-                proxyMode = config.proxyMode,
-                customProxy = config.customProxy,
-                overrides = mergedOverrides,
-                onLog = onLog,
-                onProxyStatus = { label -> onProxyStatus?.invoke(label) }
+                overrides = vaultOverrides,
+                onLog = onLog
             )
             onLog(
                 "✔ Finished '$cleanName' (${created.size}/$targetCount live accounts saved to encrypted vault)",
@@ -697,38 +715,30 @@ object VaultScriptRuntime {
             return true
         }
 
-        // 5. Proxy endpoint probing + live HTTP URL/Ping verification
+        // 5. Direct TLS endpoint & HTTP Ping verification (for bypass/main verification)
         var reachableCount = 0
-        if (endpoints.isNotEmpty()) {
-            val rawList = (fileOverrides.customProxies + endpoints).distinct().take(8)
-            onLog("🛰️ Verifying ${rawList.size} HTTPS CONNECT proxy endpoint(s)...", LogSeverity.INFO)
-            val verifiedProxies = proxyManager.probeEndpoints(rawList)
-            verifiedProxies.forEach { node ->
-                reachableCount++
-                onLog("✔ [$cleanName] HTTPS Tunnel READY: ${node.host}:${node.port} (${node.latencyMs}ms)", LogSeverity.SUCCESS)
-            }
-            if (verifiedProxies.isEmpty()) {
-                onLog("⚠️ [$cleanName] Listed proxy endpoint(s) blocked HTTPS CONNECT — auto failover will use direct/live pool", LogSeverity.WARNING)
-            }
-        }
-
         val checkUrls = buildSet {
-            addAll(urls)
-            if (isBypassScript && fileOverrides.enableHttpPing) {
-                add(fileOverrides.pingUrl)
+            if (isBypassScript && vaultOverrides.enableHttpPing) {
+                add(vaultOverrides.pingUrl)
+            }
+            if (cleanName !in BUNDLED_SYSTEM_SCRIPTS || cleanName in modified) {
+                addAll(urls.filter {
+                    !it.contains("dl-sg-production", ignoreCase = true) &&
+                        !it.contains("ABHotUpdates", ignoreCase = true) &&
+                        !it.contains("t.me/", ignoreCase = true)
+                })
             }
         }
-        val directClient by lazy { proxyManager.buildDirectHttpClient() }
-        checkUrls.take(3).forEach { url ->
+        checkUrls.take(2).forEach { url ->
             val t0 = System.currentTimeMillis()
-            var status = runCatching {
+            val status = runCatching {
                 val req = Request.Builder()
                     .url(url)
-                    .header("ReleaseVersion", fileOverrides.releaseVersion)
+                    .header("ReleaseVersion", vaultOverrides.releaseVersion)
                     .header(
                         "User-Agent",
-                        fileOverrides.customUserAgent.ifBlank {
-                            "UnityPlayer/${fileOverrides.unityVersion} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+                        vaultOverrides.customUserAgent.ifBlank {
+                            "UnityPlayer/${vaultOverrides.unityVersion} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
                         }
                     )
                     .get()
@@ -736,31 +746,36 @@ object VaultScriptRuntime {
                 httpClient.newCall(req).execute().use { resp -> resp.code }
             }.getOrDefault(-1)
 
-            if (status !in 200..499 && httpClient.proxy != Proxy.NO_PROXY) {
-                status = runCatching {
-                    val req = Request.Builder()
-                        .url(url)
-                        .header("ReleaseVersion", fileOverrides.releaseVersion)
-                        .get()
-                        .build()
-                    directClient.newCall(req).execute().use { resp -> resp.code }
-                }.getOrDefault(-1)
-            }
-
             val ms = System.currentTimeMillis() - t0
             if (status in 200..499) {
                 reachableCount++
-                onLog("🌐 [$cleanName] GET $url -> HTTP $status (${ms}ms)", LogSeverity.SUCCESS)
+                onLog("🌐 [$cleanName] Direct TLS -> HTTP $status (${ms}ms)", LogSeverity.SUCCESS)
             } else {
                 onLog("⚠️ [$cleanName] Endpoint check unreachable: $url", LogSeverity.WARNING)
             }
         }
 
-        onLog(
-            "✔ Finished '$cleanName' (Symbols: ${vars.size}, Live checks: $reachableCount)",
-            LogSeverity.SUCCESS
-        )
+        if (cleanName.equals("main.py", ignoreCase = true)) {
+            onLog(
+                "🐍 [main.py] Single-run orchestration ready -> Bio=${vaultOverrides.enableAutoBio}, Banner=${vaultOverrides.enableAutoBanner}, Homor=${vaultOverrides.enableHomorSkill}, SafePlay=${vaultOverrides.safePlayMode}",
+                LogSeverity.SUCCESS
+            )
+        } else {
+            onLog(
+                "✔ Finished '$cleanName' (Symbols: ${vars.size}, Live checks: $reachableCount)",
+                LogSeverity.SUCCESS
+            )
+        }
         return true
+    }
+
+    private fun verifyPacketBypassSelfTest(): Boolean {
+        return runCatching {
+            val probe = ProtoWireCodec.encodeFields(mapOf(1 to 1, 2 to 1))
+            val enc = CryptoUtils.encryptAesCbc(probe)
+            val dec = CryptoUtils.decryptAesCbc(enc)
+            dec.contentEquals(probe)
+        }.getOrDefault(false)
     }
 
     private fun verifyHomorCryptoSelfTest(skillId: Int): Boolean {
@@ -814,7 +829,7 @@ object VaultScriptRuntime {
 
     private val BUNDLED_SYSTEM_SCRIPTS = setOf(
         "main.py", "br_engine.py", "guest_generator.py", "auto_deps.py",
-        "homor_rudp.py", "message_ids.py", "data_pb2.py", "infoClan_pb2.py",
-        "reqClan_pb2.py", "StartMatch_pb2.py", "thunderFF_pb2.py", "requirements.txt"
+        "homor_rudp.py", "message_ids.py", "data_pb2.py", "infoclan_pb2.py",
+        "reqclan_pb2.py", "startmatch_pb2.py", "thunderff_pb2.py", "requirements.txt"
     )
 }

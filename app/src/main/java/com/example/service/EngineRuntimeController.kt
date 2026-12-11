@@ -34,7 +34,6 @@ import java.util.concurrent.atomic.AtomicLong
 data class RuntimeEngineSnapshot(
     val hostStatus: HostRuntimeStatus = HostRuntimeStatus.READY,
     val sandboxLabel: String = "Ready",
-    val activeProxyLabel: String = "AUTO POOL",
     val activeSquads: List<ActiveSquadInfo> = emptyList(),
     val isRunning: Boolean = false
 )
@@ -48,8 +47,8 @@ object EngineRuntimeController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val logSeq = AtomicLong(1L)
 
-    private var botJob: Job? = null
-    private var tgBotJob: Job? = null
+    @Volatile private var botJob: Job? = null
+    @Volatile private var tgBotJob: Job? = null
 
     private val _snapshot = MutableStateFlow(RuntimeEngineSnapshot())
     val snapshot: StateFlow<RuntimeEngineSnapshot> = _snapshot.asStateFlow()
@@ -92,10 +91,6 @@ object EngineRuntimeController {
 
     fun setIdleLabel(status: HostRuntimeStatus, label: String) {
         _snapshot.update { it.copy(hostStatus = status, sandboxLabel = label) }
-    }
-
-    fun updateProxyLabel(label: String) {
-        _snapshot.update { it.copy(activeProxyLabel = label) }
     }
 
     fun isRunning(): Boolean = botJob?.isActive == true
@@ -147,14 +142,13 @@ object EngineRuntimeController {
         }
     }
 
+    @Synchronized
     fun startAutomation(
         context: Context,
         region: String,
         botCount: Int,
         guildId: String,
         existingOnly: Boolean,
-        proxyMode: String,
-        customProxy: String,
         autoFallback: Boolean,
         targetScriptName: String? = null
     ) {
@@ -181,7 +175,6 @@ object EngineRuntimeController {
             val report = provisioner.provisionWorkspace()
             val modules = provisioner.listVaultModules()
             val modifiedCount = modules.count { it.isModified }
-            val runtimeOverrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
 
             appendLog(
                 "📦 [VAULT] Loaded ${report.installedFiles.size} AES-256 encrypted modules & ${report.requirements.size} deps",
@@ -194,37 +187,21 @@ object EngineRuntimeController {
                 )
             }
 
-            val startupProxy = proxyManager.resolveWorkingProxy(
-                mode = proxyMode,
-                customProxyRaw = customProxy,
-                extraVaultProxies = runtimeOverrides.customProxies
-            )
-            _snapshot.update { it.copy(activeProxyLabel = startupProxy.displayEndpoint) }
-
             val startupConfig = SandboxConfig(
                 region = region,
                 botCount = botCount,
                 guildId = guildId,
-                proxyMode = proxyMode,
-                customProxy = customProxy,
                 autoFallback = autoFallback
             )
 
-            VaultScriptRuntime.executeAutomationStartupChain(
+            val effectiveOverrides = VaultScriptRuntime.executeAutomationStartupChain(
                 provisioner = provisioner,
-                proxyManager = proxyManager,
-                httpClient = proxyManager.buildHttpClient(startupProxy),
+                httpClient = proxyManager.buildDirectHttpClient(),
                 garenaEngine = garenaEngine,
                 config = startupConfig,
                 entryScriptName = targetScriptName ?: "main.py",
-                allowSubModuleExecution = !targetScriptName.isNullOrBlank() && targetScriptName != "main.py",
-                onLog = ::appendLog,
-                onProxyStatus = { proxyLabel ->
-                    _snapshot.update { it.copy(activeProxyLabel = proxyLabel) }
-                }
+                onLog = ::appendLog
             )
-
-            val refreshedOverrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
 
             try {
                 garenaEngine.runAutomationSession(
@@ -232,14 +209,9 @@ object EngineRuntimeController {
                     requestedCount = botCount,
                     guildId = guildId,
                     useExistingOnly = existingOnly,
-                    proxyMode = proxyMode,
-                    customProxy = customProxy,
                     autoFallback = autoFallback,
-                    overrides = refreshedOverrides,
+                    overrides = effectiveOverrides,
                     onLog = ::appendLog,
-                    onProxyStatus = { proxyLabel ->
-                        _snapshot.update { it.copy(activeProxyLabel = proxyLabel) }
-                    },
                     onSquadsUpdated = { squads ->
                         _snapshot.update { it.copy(activeSquads = squads) }
                         val liveCount = squads.sumOf { it.members.size }
@@ -280,6 +252,7 @@ object EngineRuntimeController {
         }
     }
 
+    @Synchronized
     fun stopAutomation(
         context: Context,
         status: HostRuntimeStatus = HostRuntimeStatus.STOPPED,
@@ -322,26 +295,17 @@ object EngineRuntimeController {
             val dataRepo = WorkspaceDataRepository(provisioner)
             val proxyManager = ProxyManager()
             val garenaEngine = GarenaAccountEngine(appContext, provisioner, dataRepo, proxyManager)
-            val runtimeOverrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
-            val proxy = proxyManager.resolveWorkingProxy(
-                mode = config.proxyMode,
-                customProxyRaw = config.customProxy,
-                extraVaultProxies = runtimeOverrides.customProxies,
-                onLog = ::appendLog
-            )
-            _snapshot.update { it.copy(activeProxyLabel = proxy.displayEndpoint) }
+            val isGeneratorOnly = fileName.trim().equals("guest_generator.py", ignoreCase = true)
 
             val ran = VaultScriptRuntime.executeVaultModule(
                 provisioner = provisioner,
                 fileName = fileName,
-                proxyManager = proxyManager,
-                httpClient = proxyManager.buildHttpClient(proxy),
+                httpClient = proxyManager.buildDirectHttpClient(),
                 garenaEngine = garenaEngine,
                 config = config,
                 onLog = ::appendLog,
-                onProxyStatus = { label ->
-                    _snapshot.update { it.copy(activeProxyLabel = label) }
-                }
+                executeGuestBatchInChain = isGeneratorOnly,
+                executeHomorNetworkSync = !isGeneratorOnly
             )
             if (!ran) {
                 appendLog("⚠️ Module $fileName not found in encrypted vault.", LogSeverity.WARNING)

@@ -462,7 +462,7 @@ private fun LiveConsoleCard(
                     listOf(
                         "run main.py" to "run main.py",
                         "run guest_generator.py" to "guest_generator",
-                        "check proxy" to "proxy check",
+                        "bypass homor_rudp.py" to "run bypass",
                         "pip install -r requirements.txt" to "install deps"
                     ).forEach { (cmd, label) ->
                         Surface(

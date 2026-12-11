@@ -25,7 +25,6 @@ import com.example.engine.CommandProcessor
 import com.example.engine.ConsoleLogLine
 import com.example.engine.GlorySnapshot
 import com.example.engine.LogSeverity
-import com.example.engine.ProxyManager
 import com.example.engine.RequirementStatus
 import com.example.engine.VaultModuleInfo
 import com.example.engine.WorkspaceDataRepository
@@ -53,8 +52,7 @@ enum class TermuxWizardStage {
     NONE,
     LAUNCH_MODE,
     SERVER_REGION,
-    GUILD_ID,
-    PROXY_MODE
+    GUILD_ID
 }
 
 enum class AppEntryStage {
@@ -76,7 +74,6 @@ data class MainUiState(
     val commandInput: String = "",
     val wizardStage: TermuxWizardStage = TermuxWizardStage.NONE,
     val wizardOptions: List<WizardQuickOption> = emptyList(),
-    val activeProxyLabel: String = "AUTO POOL",
     val activeLicense: LicenseKeySummary? = null,
     val currentDeviceId: String = "",
     val deviceShieldId: String = "SHIELD-00000",
@@ -138,7 +135,6 @@ class MainViewModel(
     private val licenseManager = LicenseManager(appContext, database.licenseDao(), prefs, firestoreRepo, rtdbRepo)
     private val provisioner = WorkspaceProvisioner(appContext)
     private val dataRepo = WorkspaceDataRepository(provisioner)
-    private val proxyManager = ProxyManager()
     private val commandProcessor = CommandProcessor(provisioner, dataRepo)
     private val coordinator = OwnerControlCoordinator(appContext, licenseManager, rtdbRepo, provisioner)
 
@@ -150,7 +146,6 @@ class MainViewModel(
     private var wizardExistingOnly: Boolean = false
     private var wizardRegion: String = "IND"
     private var wizardGuildId: String = "3057112074"
-    private var wizardProxyMode: String = "AUTO"
     private var wizardTargetScript: String? = null
 
     private val _uiState = MutableStateFlow(
@@ -195,7 +190,6 @@ class MainViewModel(
                     state.copy(
                         hostStatus = snap.hostStatus,
                         sandboxLabel = if (shouldSyncLabel) snap.sandboxLabel else state.sandboxLabel,
-                        activeProxyLabel = snap.activeProxyLabel,
                         activeSquads = snap.activeSquads
                     )
                 }
@@ -276,11 +270,6 @@ class MainViewModel(
                 startTelegramLoopInternal(shieldId)
             }
             coordinator.reportDevicePresence(deviceId, shieldId, restoredLicense)
-
-            val cfg = prefs.sandboxConfigFlow.first()
-            val vaultProxies = com.example.engine.VaultScriptRuntime.parseVaultOverrides(provisioner).customProxies
-            val prewarmedProxy = proxyManager.resolveWorkingProxy(cfg.proxyMode, cfg.customProxy, vaultProxies)
-            EngineRuntimeController.updateProxyLabel(prewarmedProxy.displayEndpoint)
 
             if (report.missingFiles.isNotEmpty()) {
                 appendLog("⚠️ Auto-setup notice: missing ${report.missingFiles.joinToString()}", LogSeverity.WARNING)
@@ -716,6 +705,10 @@ class MainViewModel(
             appendLog("⚡ Engine already running (${state.activeSquads.size} active squads).", LogSeverity.ACCENT)
             return
         }
+        if (state.wizardStage != TermuxWizardStage.NONE) {
+            appendLog("⚡ Setup wizard is already waiting for your selection above.", LogSeverity.ACCENT)
+            return
+        }
         wizardTargetScript = targetScript
         beginInteractiveTermuxWizard()
     }
@@ -756,7 +749,7 @@ class MainViewModel(
     }
 
     private fun beginInteractiveTermuxWizard() {
-        val existingCount = _uiState.value.loadedAccounts.size.coerceAtLeast(25)
+        val existingCount = _uiState.value.loadedAccounts.size
         appendLog("┏━━ 01 · LAUNCH MODE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓", LogSeverity.ACCENT)
         appendLog("┃ ◆ 1  Create 4 Verified Accounts   (1 BR Squad) ┃", LogSeverity.SUCCESS)
         appendLog("┃ ◆ 2  Create 8 Verified Accounts   (2 BR Squads)┃", LogSeverity.INFO)
@@ -801,24 +794,10 @@ class MainViewModel(
             TermuxWizardStage.GUILD_ID -> {
                 val cleaned = input.trim()
                 if (cleaned == "0" || cleaned.equals("skip", ignoreCase = true) || cleaned.all { it.isDigit() }) {
-                    wizardGuildId = if (cleaned.equals("skip", ignoreCase = true)) "0" else cleaned
-                    showProxyPrompt()
+                    wizardGuildId = if (cleaned.equals("skip", ignoreCase = true) || cleaned.isEmpty()) "0" else cleaned
+                    finishWizardAndRun()
                 } else {
                     appendLog("▲ Guild ID must contain numbers only (or 0 to skip).", LogSeverity.WARNING)
-                }
-            }
-            TermuxWizardStage.PROXY_MODE -> when (input.trim()) {
-                "1", "AUTO", "auto" -> { wizardProxyMode = "AUTO"; finishWizardAndRun() }
-                "2", "DIRECT", "direct" -> { wizardProxyMode = "DIRECT"; finishWizardAndRun() }
-                else -> if (proxyManager.parseCustomProxy(input) != null) {
-                    wizardProxyMode = "CUSTOM"
-                    viewModelScope.launch {
-                        val updated = _uiState.value.sandboxConfig.copy(proxyMode = "CUSTOM", customProxy = input.trim())
-                        prefs.saveSandboxConfig(updated)
-                        finishWizardAndRun(customProxyOverride = input.trim())
-                    }
-                } else {
-                    appendLog("▲ Choose 1 (Auto Proxy), 2 (Direct), or type host:port.", LogSeverity.WARNING)
                 }
             }
             TermuxWizardStage.NONE -> Unit
@@ -853,39 +832,21 @@ class MainViewModel(
         }
     }
 
-    private fun showProxyPrompt() {
-        val custom = _uiState.value.sandboxConfig.customProxy
-        appendLog("┏━━ 04 · PROXY ROUTING ━━━━━━━━━━━━━━━━━━━━━━━━━━┓", LogSeverity.ACCENT)
-        appendLog("┃ ◆ 1  Auto Proxy Pool + Direct Failover (Fast)  ┃", LogSeverity.SUCCESS)
-        appendLog("┃ ◆ 2  Direct Connection                         ┃", LogSeverity.INFO)
-        if (custom.isNotBlank()) appendLog("┃ ◆ Type $custom for Saved Custom Proxy          ┃", LogSeverity.WARNING)
-        appendLog("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛", LogSeverity.ACCENT)
-        appendLog("┌─[SR24]─▸ Proxy Mode (1 / 2 or host:port) :", LogSeverity.COMMAND)
-        val options = buildList {
-            add(WizardQuickOption("1", "1 • Auto Proxy"))
-            if (custom.isNotBlank()) add(WizardQuickOption(custom, "Custom ($custom)"))
-            add(WizardQuickOption("2", "2 • Direct"))
-        }
-        _uiState.update { it.copy(wizardStage = TermuxWizardStage.PROXY_MODE, wizardOptions = options) }
-    }
-
-    private fun finishWizardAndRun(customProxyOverride: String? = null) {
+    private fun finishWizardAndRun() {
         _uiState.update { it.copy(wizardStage = TermuxWizardStage.NONE, wizardOptions = emptyList()) }
         val cfg = _uiState.value.sandboxConfig
-        val resolvedCustom = customProxyOverride ?: cfg.customProxy
         viewModelScope.launch {
             val updatedCfg = cfg.copy(
                 region = wizardRegion,
                 botCount = wizardCount,
-                guildId = wizardGuildId,
-                proxyMode = wizardProxyMode,
-                customProxy = resolvedCustom
+                guildId = wizardGuildId
             )
             prefs.saveSandboxConfig(updatedCfg)
             if (currentAuthUid != null) firestoreRepo.saveUserConfig(updatedCfg)
         }
-        launchBotExecution(wizardRegion, wizardCount, wizardGuildId, wizardExistingOnly, wizardProxyMode, resolvedCustom, cfg.autoFallback, wizardTargetScript)
+        val targetScript = wizardTargetScript
         wizardTargetScript = null
+        launchBotExecution(wizardRegion, wizardCount, wizardGuildId, wizardExistingOnly, cfg.autoFallback, targetScript)
     }
 
     private fun clearConsole() {
@@ -908,13 +869,11 @@ class MainViewModel(
         botCount: Int,
         guildId: String,
         existingOnly: Boolean,
-        proxyMode: String,
-        customProxy: String,
         autoFallback: Boolean,
         targetScriptName: String? = null
     ) {
-        FirebaseManager.logEvent(appContext, "engine_started", mapOf("region" to region, "bot_count" to botCount.toString(), "proxy_mode" to proxyMode))
-        EngineRuntimeController.startAutomation(appContext, region, botCount, guildId, existingOnly, proxyMode, customProxy, autoFallback, targetScriptName)
+        FirebaseManager.logEvent(appContext, "engine_started", mapOf("region" to region, "bot_count" to botCount.toString()))
+        EngineRuntimeController.startAutomation(appContext, region, botCount, guildId, existingOnly, autoFallback, targetScriptName)
     }
 
     fun openLicenseDialog() {
@@ -978,7 +937,7 @@ class MainViewModel(
             prefs.saveSandboxConfig(config)
             if (currentAuthUid != null) firestoreRepo.saveUserConfig(config)
             _uiState.update { it.copy(showSettingsDialog = false) }
-            appendLog("⚙ Config saved: Region=${config.region} • Bots=${config.botCount} • Proxy=${config.proxyMode}", LogSeverity.ACCENT)
+            appendLog("⚙ Config saved: Region=${config.region} • Bots=${config.botCount}", LogSeverity.ACCENT)
         }
     }
 
@@ -1237,8 +1196,11 @@ class MainViewModel(
 
     fun runAdminModule(fileName: String) {
         _uiState.update { it.copy(showAdminPanelDialog = false, adminFileStatusMessage = "Running $fileName...") }
-        if (fileName in setOf("main.py", "br_engine.py")) onStartClickedInternal(fileName)
-        else EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, _uiState.value.sandboxConfig)
+        if (fileName.equals("main.py", ignoreCase = true) || fileName.equals("br_engine.py", ignoreCase = true)) {
+            onStartClickedInternal(fileName)
+        } else {
+            EngineRuntimeController.runStandaloneVaultScript(appContext, fileName, _uiState.value.sandboxConfig)
+        }
     }
 
     fun restoreDefaultVaultFiles() {

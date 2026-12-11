@@ -80,8 +80,6 @@ fun SettingsConfigDialog(
     var botCount by remember { mutableIntStateOf(currentConfig.botCount) }
     var guildId by remember { mutableStateOf(currentConfig.guildId) }
     var autoFallback by remember { mutableStateOf(currentConfig.autoFallback) }
-    var proxyMode by remember { mutableStateOf(currentConfig.proxyMode) }
-    var customProxy by remember { mutableStateOf(currentConfig.customProxy) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -163,40 +161,6 @@ fun SettingsConfigDialog(
                     )
                 )
 
-                Text(
-                    text = stringResource(R.string.settings_proxy_mode_label),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = NeonCyan
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("AUTO", "CUSTOM", "DIRECT").forEach { mode ->
-                        SelectorChip(
-                            label = mode,
-                            selected = proxyMode == mode,
-                            onClick = { proxyMode = mode }
-                        )
-                    }
-                }
-
-                if (proxyMode == "CUSTOM") {
-                    OutlinedTextField(
-                        value = customProxy,
-                        onValueChange = { customProxy = it.trim() },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_custom_proxy_input"),
-                        label = { Text(stringResource(R.string.settings_custom_proxy_label)) },
-                        placeholder = { Text(stringResource(R.string.settings_custom_proxy_hint)) },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = NeonCyan,
-                            unfocusedBorderColor = BorderSubtle,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
-                        )
-                    )
-                }
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -255,9 +219,7 @@ fun SettingsConfigDialog(
                                 region = region,
                                 botCount = botCount,
                                 guildId = guildId.ifBlank { "3057112074" },
-                                autoFallback = autoFallback,
-                                proxyMode = proxyMode,
-                                customProxy = customProxy
+                                autoFallback = autoFallback
                             )
                         )
                     },
@@ -406,21 +368,6 @@ fun LiveHudDialog(
                 ) {
                     when (activeTab) {
                         0 -> {
-                            item {
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = SurfaceConsole,
-                                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.5f))
-                                ) {
-                                    Text(
-                                        text = "Proxy Route: ${uiState.activeProxyLabel}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = NeonCyan,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                                    )
-                                }
-                            }
                             if (uiState.activeSquads.isEmpty()) {
                                 item {
                                     Text(

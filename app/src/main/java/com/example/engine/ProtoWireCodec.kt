@@ -111,8 +111,9 @@ object ProtoWireCodec {
         while (offset < data.size) {
             val (header, nextOffset) = decodeVarint(data, offset)
             offset = nextOffset
-            if (header == null) break
+            if (header == null || header <= 0L) break
             val fieldNum = (header ushr 3).toInt()
+            if (fieldNum <= 0) break
             val wireType = (header and 0x7L).toInt()
             when (wireType) {
                 0 -> {
@@ -136,9 +137,137 @@ object ProtoWireCodec {
         return result
     }
 
+    fun decodeRawFieldsMulti(data: ByteArray): Map<Int, List<Any>> {
+        val result = linkedMapOf<Int, MutableList<Any>>()
+        var offset = 0
+        while (offset < data.size) {
+            val (header, nextOffset) = decodeVarint(data, offset)
+            offset = nextOffset
+            if (header == null || header <= 0L) break
+            val fieldNum = (header ushr 3).toInt()
+            if (fieldNum <= 0) break
+            val wireType = (header and 0x7L).toInt()
+            when (wireType) {
+                0 -> {
+                    val (v, afterVal) = decodeVarint(data, offset)
+                    offset = afterVal
+                    if (v != null) result.getOrPut(fieldNum) { mutableListOf() }.add(v)
+                }
+                2 -> {
+                    val (len, afterLen) = decodeVarint(data, offset)
+                    offset = afterLen
+                    if (len == null || len < 0 || offset + len.toInt() > data.size) break
+                    val slice = data.copyOfRange(offset, offset + len.toInt())
+                    result.getOrPut(fieldNum) { mutableListOf() }.add(slice)
+                    offset += len.toInt()
+                }
+                1 -> {
+                    if (offset + 8 > data.size) break
+                    result.getOrPut(fieldNum) { mutableListOf() }.add(data.copyOfRange(offset, offset + 8))
+                    offset += 8
+                }
+                5 -> {
+                    if (offset + 4 > data.size) break
+                    result.getOrPut(fieldNum) { mutableListOf() }.add(data.copyOfRange(offset, offset + 4))
+                    offset += 4
+                }
+                else -> break
+            }
+        }
+        return result
+    }
+
+    fun rewriteProtoWire(
+        data: ByteArray,
+        transform: (fieldNum: Int, wireType: Int, valueBytes: ByteArray) -> ByteArray?
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        var offset = 0
+        while (offset < data.size) {
+            val tagStart = offset
+            val (header, afterHeader) = decodeVarint(data, offset)
+            if (header == null || header == 0L) {
+                out.write(data, tagStart, data.size - tagStart)
+                break
+            }
+            offset = afterHeader
+            val fieldNum = (header ushr 3).toInt()
+            val wireType = (header and 0x7L).toInt()
+            when (wireType) {
+                0 -> {
+                    val (_, afterVal) = decodeVarint(data, offset)
+                    out.write(data, tagStart, afterVal - tagStart)
+                    offset = afterVal
+                }
+                1 -> {
+                    if (offset + 8 > data.size) {
+                        out.write(data, tagStart, data.size - tagStart)
+                        break
+                    }
+                    out.write(data, tagStart, (offset + 8) - tagStart)
+                    offset += 8
+                }
+                5 -> {
+                    if (offset + 4 > data.size) {
+                        out.write(data, tagStart, data.size - tagStart)
+                        break
+                    }
+                    out.write(data, tagStart, (offset + 4) - tagStart)
+                    offset += 4
+                }
+                2 -> {
+                    val (len, afterLen) = decodeVarint(data, offset)
+                    if (len == null || len < 0 || afterLen + len.toInt() > data.size) {
+                        out.write(data, tagStart, data.size - tagStart)
+                        break
+                    }
+                    val valSlice = data.copyOfRange(afterLen, afterLen + len.toInt())
+                    val replacement = transform(fieldNum, wireType, valSlice) ?: valSlice
+                    out.write(encodeVarint(header))
+                    out.write(encodeVarint(replacement.size.toLong()))
+                    out.write(replacement)
+                    offset = afterLen + len.toInt()
+                }
+                else -> {
+                    out.write(data, tagStart, data.size - tagStart)
+                    break
+                }
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private val BAN_STATUS_CODES = setOf(2L, 3L, 8L, 9L, 10L, 14L, 15L)
+    private val BAN_KEYWORDS = listOf(
+        "protection bypass", "account banned", "suspended", "frozen", "terminated", "restricted"
+    )
+
+    fun detectMajorLoginBan(responseBytes: ByteArray): String? {
+        if (responseBytes.isEmpty()) return null
+        val lowRaw = responseBytes.toString(StandardCharsets.ISO_8859_1).lowercase()
+        for (kw in BAN_KEYWORDS) {
+            if (lowRaw.contains(kw)) {
+                return "Server response flagged: $kw"
+            }
+        }
+        val offsets = listOf(0, 64, 48, 32, 16, 8, 4)
+        for (off in offsets) {
+            if (off >= responseBytes.size) continue
+            val fields = decodeRawFields(responseBytes.copyOfRange(off, responseBytes.size))
+            if (fields.isEmpty()) continue
+            val hasJwt = (fields[8] as? ByteArray)?.size?.let { it > 40 } == true
+            if (hasJwt) return null
+            val statusVal = (fields[2] as? Long) ?: (fields[3] as? Long)
+            if (statusVal != null && statusVal in BAN_STATUS_CODES && fields.size <= 6) {
+                return "Server status=$statusVal"
+            }
+        }
+        return null
+    }
+
     fun extractMajorLogin(responseBytes: ByteArray): MajorLoginParsed? {
         if (responseBytes.size <= 32) return null
-        val offsets = listOf(0, 64, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4)
+        val offsets = listOf(64, 0, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4)
         var bestFields: Map<Int, Any>? = null
         var bestScore = -1
 
@@ -187,7 +316,7 @@ object ProtoWireCodec {
 
     fun extractGetLoginData(responseBytes: ByteArray): GetLoginDataParsed? {
         if (responseBytes.size < 20) return null
-        val offsets = listOf(0, 64, 48, 32, 16, 8, 4)
+        val offsets = listOf(0, 64, 48, 32, 80, 16, 128, 8, 96, 4)
         for (off in offsets) {
             if (off >= responseBytes.size) continue
             val fields = decodeRawFields(responseBytes.copyOfRange(off, responseBytes.size))
@@ -195,8 +324,9 @@ object ProtoWireCodec {
                 val nick = (fields[4] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.isNotBlank() }
                 val funcAddr = (fields[14] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.contains(":") }
                 val infoAddr = (fields[32] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.contains(":") }
+                val accId = (fields[1] as? Long) ?: (fields[5] as? Long)
                 return GetLoginDataParsed(
-                    accountId = fields[1] as? Long,
+                    accountId = accId,
                     nickname = nick,
                     level = (fields[6] as? Long)?.toInt(),
                     exp = (fields[7] as? Long)?.toInt(),

@@ -319,6 +319,8 @@ class WorkspaceProvisioner(private val context: Context) {
             .filterNot { deleted.contains(it) }
     }
 
+    fun listModifiedNamesSync(): Set<String> = loadModifiedFlags()
+
     suspend fun listVaultModules(): List<VaultModuleInfo> = withContext(Dispatchers.IO) {
         val names = listAllKnownNamesSync()
         val modified = loadModifiedFlags()

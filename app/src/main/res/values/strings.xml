@@ -12,7 +12,7 @@
     <string name="vip_perks_header">VIP LOUNGE SYSTEM PERKS</string>
     <string name="vip_pro_tier_badge">PRO TIER</string>
     <string name="vip_perk_priority_title">Priority Engine</string>
-    <string name="vip_perk_priority_desc">Turbo launch &amp; proxy route</string>
+    <string name="vip_perk_priority_desc">Turbo launch &amp; direct TLS engine</string>
     <string name="vip_perk_royal_title">Royal Wing Shield</string>
     <string name="vip_perk_royal_desc">Encrypted vault protection</string>
     <string name="vip_perk_macro_title">Macro Commands</string>
@@ -124,11 +124,6 @@
     <string name="maintenance_close">CLOSE</string>
     <string name="maintenance_saved_toast">Cloud policy saved</string>
     <string name="maintenance_no_link_toast">No Telegram link configured yet</string>
-
-    <!-- Proxy & Settings -->
-    <string name="settings_proxy_mode_label">Proxy Routing</string>
-    <string name="settings_custom_proxy_label">Custom Proxy (host:port)</string>
-    <string name="settings_custom_proxy_hint">e.g. 103.152.112.162:80</string>
 
     <!-- HUD -->
     <string name="hud_title">LIVE SQUAD &amp; CLAN HUD</string>

@@ -59,23 +59,11 @@ class SrTermHostUnitTest {
     }
 
     @Test
-    fun parseCustomProxyHandlesHostPortAndScheme() {
+    fun proxyManagerBuildsDirectClientWithNoProxy() {
         val manager = ProxyManager()
-        val parsed = manager.parseCustomProxy("http://103.152.112.162:8080")
-        assertEquals("103.152.112.162", parsed?.host)
-        assertEquals(8080, parsed?.port)
-        assertEquals(java.net.Proxy.Type.HTTP, parsed?.type)
-
-        val socks = manager.parseCustomProxy("socks5://user:pass@43.134.68.153:1080")
-        assertEquals("43.134.68.153", socks?.host)
-        assertEquals(1080, socks?.port)
-        assertEquals(java.net.Proxy.Type.SOCKS, socks?.type)
-
-        val plain = manager.parseCustomProxy("103.174.102.127:3128")
-        assertEquals("103.174.102.127", plain?.host)
-        assertEquals(3128, plain?.port)
-
-        assertNull(manager.parseCustomProxy("invalid_proxy"))
+        val client = manager.buildDirectHttpClient()
+        assertEquals(java.net.Proxy.NO_PROXY, client.proxy)
+        assertEquals(java.net.Proxy.NO_PROXY, manager.buildHttpClient().proxy)
     }
 
     @Test
@@ -157,11 +145,10 @@ class SrTermHostUnitTest {
                 region = "ind"
                 bot_count = 6
                 guild_id = 3057112074
-                PROXY = "103.152.112.162:8080"
                 URL_MAJOR_LOGIN = "https://custom.login.example/MajorLogin"
                 START_MATCH_INTERVAL = 2
-            """.trimIndent(),
-            "proxies.txt" to "43.134.68.153:3128\n"
+                _MINI_CLAN_JOIN_API = "https://custom-join.example/join"
+            """.trimIndent()
         )
         val overrides = VaultScriptRuntime.parseOverridesFromSources(sources)
         assertEquals("OB56", overrides.releaseVersion)
@@ -169,10 +156,51 @@ class SrTermHostUnitTest {
         assertEquals("IND", overrides.defaultRegionOverride)
         assertEquals(6, overrides.defaultBotCountOverride)
         assertEquals("3057112074", overrides.clanIdOverride)
-        assertTrue(overrides.customProxies.contains("103.152.112.162:8080"))
-        assertTrue(overrides.customProxies.contains("43.134.68.153:3128"))
         assertEquals("https://custom.login.example/MajorLogin", overrides.urlMajorLogin)
         assertEquals(2000L, overrides.startMatchIntervalMs)
+        assertEquals("https://custom-join.example/join", overrides.clanJoinApiUrl)
+    }
+
+    @Test
+    fun vaultScriptRuntimePrioritizesCustomBypassOverridesOverBundled() {
+        val sources = mapOf(
+            "br_engine.py" to """
+                SAFE_PLAY_MODE = True
+                SKILL_HOMOR = 5506
+                ENABLE_AUTO_BANNER = True
+                ENABLE_AUTO_BIO = True
+            """.trimIndent(),
+            "main.py" to """
+                _MINI_COOKIE = "datadome=main_cookie"
+                _MINI_SKILL_HOMOR = 5506
+            """.trimIndent(),
+            "custom_bypass.py" to """
+                SAFE_PLAY_MODE = False
+                _MINI_COOKIE = "datadome=custom_bypass_cookie"
+                USER_AGENT = "GarenaMSDK/4.0.99(BypassDevice;Android 14;en;IND;app 1.134.21 2019121269;)"
+                SKILL_HOMOR = 7708
+                AUTO_BANNER = False
+                _MINI_AUTO_BIO = False
+            """.trimIndent()
+        )
+        val overrides = VaultScriptRuntime.parseOverridesFromSources(sources)
+        assertFalse(overrides.safePlayMode)
+        assertEquals("datadome=custom_bypass_cookie", overrides.customCookie)
+        assertTrue(overrides.customUserAgent.contains("BypassDevice"))
+        assertEquals(7708, overrides.homorSkillId)
+        assertFalse(overrides.enableAutoBanner)
+        assertFalse(overrides.enableAutoBio)
+    }
+
+    @Test
+    fun packetCodecBuildsBannerAndBioPayloads() {
+        assertTrue(GarenaPacketCodec.CLAIM_AVATAR_BYTES.isNotEmpty())
+        assertTrue(GarenaPacketCodec.CHOOSE_HEAD_PIC_BYTES.isNotEmpty())
+        val bioEnc = GarenaPacketCodec.buildUpdateSocialBioPayload("SR GAMER BOT")
+        assertTrue(bioEnc.isNotEmpty())
+        assertEquals(0, bioEnc.size % 16)
+        val decoded = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(bioEnc))
+        assertEquals("SR GAMER BOT", String(decoded[8] as ByteArray))
     }
 
     @Test
@@ -182,10 +210,14 @@ class SrTermHostUnitTest {
             accessToken = "tok_123",
             openId = "00112233445566778899aabbccddeeff",
             langCode = "en",
-            gameVersion = "1.132.21"
+            gameVersion = "1.134.14"
         )
         assertTrue(regPayload.isNotEmpty())
         assertTrue(regPayload.size % 16 == 0)
+        val regDecoded = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(regPayload))
+        assertArrayEquals(GarenaPacketCodec.FIELD_22_GGRE_BYTES, regDecoded[22] as ByteArray)
+        assertFalse(regDecoded.containsKey(20))
+        assertFalse(regDecoded.containsKey(21))
 
         val tcpStart = GarenaPacketCodec.buildTcpStartupPacket(
             accountId = 19308563698L,
@@ -198,17 +230,141 @@ class SrTermHostUnitTest {
         assertEquals(0x72.toByte(), tcpStart[0])
         assertEquals(0x14.toByte(), tcpStart[1])
 
-        val teamPkt = GarenaPacketCodec.createTeamPacket("1.132.21", "BD")
+        val chatStart = GarenaPacketCodec.buildTcpStartupPacket(
+            accountId = 19308563698L,
+            jwtToken = "jwt.header.sig",
+            serverTime = 1712000000L,
+            key = CryptoUtils.AES_KEY,
+            iv = CryptoUtils.AES_IV,
+            region = "BD",
+            type = "ChaT"
+        )
+        assertEquals(0x92.toByte(), chatStart[0])
+        assertEquals(0x19.toByte(), chatStart[1])
+
+        val teamPkt = GarenaPacketCodec.createTeamPacket("1.134.14", "BD")
         assertEquals(0x05.toByte(), teamPkt[0])
         assertEquals(0x19.toByte(), teamPkt[1])
 
-        val teaOut = GarenaPacketCodec.teaCbcEncrypt(ByteArray(16) { 0x41 }, CryptoUtils.AES_KEY)
-        assertEquals(16, teaOut.size)
+        val startTeamPkt = GarenaPacketCodec.startTeamMatchPacket(19308563698L, "IND")
+        assertEquals(0x05.toByte(), startTeamPkt[0])
+        assertEquals(0x14.toByte(), startTeamPkt[1])
+        val startTeamDec = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(startTeamPkt.copyOfRange(6, startTeamPkt.size)))
+        val startInner = ProtoWireCodec.decodeRawFields(startTeamDec[2] as ByteArray)
+        assertEquals(19308563698L, startInner[1])
+        assertEquals(1L, startInner[3])
+        assertEquals(3L, startInner[4])
+        assertEquals(1L, startInner[8])
+        assertEquals(1L, startInner[13])
+        assertEquals(1L, startInner[14])
 
-        val helloPkt = GarenaPacketCodec.buildUdpHelloPacket(19308563698L, CryptoUtils.AES_KEY)
-        assertEquals(0x5A.toByte(), helloPkt[0])
-        val expectedCrc = GarenaPacketCodec.crc7(helloPkt, 2).toByte()
+        val brSearch = GarenaPacketCodec.buildBrSearchPacket("BD", clientVersion = "1.134.14")
+        assertEquals(0x03.toByte(), brSearch[0])
+        assertEquals(0x19.toByte(), brSearch[1])
+        val patchedRaw = CryptoUtils.decryptAesCbc(brSearch.copyOfRange(6, brSearch.size))
+        val patchedUtf = patchedRaw.toString(java.nio.charset.StandardCharsets.UTF_8)
+        assertFalse(patchedUtf.contains("EUROPE"))
+        assertFalse(patchedUtf.contains("1.130.22"))
+        assertTrue(patchedUtf.contains("BD"))
+        assertTrue(patchedUtf.contains("1.134.14"))
+
+        val fakeInviteProto = ProtoWireCodec.encodeFields(
+            mapOf(
+                4 to 1,
+                5 to mapOf(
+                    1 to 19308563698L,
+                    6 to "srvgrp_9f8a7b6c5d4e3f2a10",
+                    11 to "4829104"
+                )
+            )
+        )
+        val fakeInviteFrame = CryptoUtils.hexToBytes("051900000000") + fakeInviteProto
+        val parsedInvite = GarenaPacketCodec.parseTeamInviteFrame(fakeInviteFrame)
+        assertEquals("srvgrp_9f8a7b6c5d4e3f2a10", parsedInvite?.groupId)
+        assertEquals(19308563698L, parsedInvite?.inviterUid)
+        assertEquals("4829104", parsedInvite?.teamCode)
+
+        val teaOut = GarenaPacketCodec.homorTeaEncode(ByteArray(16) { 0x41 }, CryptoUtils.AES_KEY)
+        assertTrue(teaOut.size >= 16)
+        assertEquals(0, teaOut.size % 8)
+
+        val helloPkt = GarenaPacketCodec.buildUdpHelloPacket(19308563698L, CryptoUtils.AES_KEY, "30142")
+        assertEquals(0x63.toByte(), helloPkt[0])
+        val expectedCrc = (GarenaPacketCodec.homorCrc7(helloPkt, offset = 2) and 0x7F).toByte()
         assertEquals(expectedCrc, helloPkt[1])
+        val decodedHello = GarenaPacketCodec.decodePacket(helloPkt, CryptoUtils.AES_KEY, "30142")
+        assertTrue(decodedHello != null && decodedHello.crcOk && decodedHello.cmd == 1)
+
+        val udpPing = GarenaPacketCodec.buildUdpPingPacket(CryptoUtils.AES_KEY, "30142")
+        val decodedPing = GarenaPacketCodec.decodePacket(udpPing, CryptoUtils.AES_KEY, "30142")
+        assertTrue(decodedPing != null && decodedPing.crcOk && decodedPing.cmd == 3)
+
+        val homorMasked = GarenaPacketCodec.buildHomorSkillPacket(
+            keyBytes = CryptoUtils.AES_KEY,
+            msgKey = 0x6E,
+            orderId = 0x8001,
+            accountId = 19308563698L,
+            matchCode = "30142"
+        )
+        val decodedHomor = GarenaPacketCodec.decodePacket(homorMasked, CryptoUtils.AES_KEY, "30142")
+        assertTrue(decodedHomor != null && decodedHomor.crcOk && decodedHomor.cmd == GarenaPacketCodec.CMD_USE_ACTIVE_SKILL)
+
+        val srSources = mapOf(
+            "br_engine.py" to "GEN_NAME_PREFIX = \"sr24_\"\nSAFE_PLAY_MODE = True\n",
+            "main.py" to "RELEASE_VERSION = \"OB55\"\n_MINI_SKILL_HOMOR = 5506\n"
+        )
+        assertEquals("SR", VaultScriptRuntime.parseOverridesFromSources(srSources).nickPrefix)
+
+        val (thunder, sharma) = GarenaPacketCodec.buildMatchStartupPackets(
+            token = "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            udpKeyBytes = CryptoUtils.AES_KEY,
+            matchCode = "30142",
+            accountId = 19308563698L,
+            blockVal = 123456L,
+            serverIpPort = "127.0.0.1:10001",
+            region = "BD"
+        )
+        val decThunder = GarenaPacketCodec.decodePacket(thunder, CryptoUtils.AES_KEY, "30142")
+        val decSharma = GarenaPacketCodec.decodePacket(sharma, CryptoUtils.AES_KEY, "30142")
+        assertTrue(decThunder != null && decThunder.crcOk && decThunder.cmd == 447)
+        assertTrue(decSharma != null && decSharma.crcOk && decSharma.cmd == 448)
+
+        val tick2000 = GarenaPacketCodec.buildPhaseTick2000Packet(CryptoUtils.AES_KEY, "30142", 0x6A, 42L)
+        val dec2000 = GarenaPacketCodec.decodePacket(tick2000, CryptoUtils.AES_KEY, "30142")
+        assertTrue(dec2000 != null && dec2000.crcOk && dec2000.cmd == 2000)
+
+        val sync2001 = GarenaPacketCodec.buildPlayerStateSync2001Packet(
+            udpKey = CryptoUtils.AES_KEY,
+            matchCode = "30142",
+            msgKey = 0x6B,
+            slot = 1,
+            pos = Triple(12000L, 1200L, 34000L),
+            stick = Triple(100L, 0L, 0L),
+            moveInput = 100L to 0L,
+            vel = Triple(350L, 0L, 0L),
+            physxState = 1,
+            physxPose = 2,
+            facing = Triple(1.0f, 0.0f, 0.0f),
+            netTick = 45,
+            counterMs = 1200L
+        )
+        val dec2001 = GarenaPacketCodec.decodePacket(sync2001, CryptoUtils.AES_KEY, "30142")
+        assertTrue(dec2001 != null && dec2001.crcOk && dec2001.cmd == 2001)
+
+        val httpPing = GarenaPacketCodec.buildHttpPingPayload(19308563698L, 1712000000L)
+        assertEquals(16, httpPing.size)
+    }
+
+    @Test
+    fun majorLoginBanDetectionIdentifiesBannedResponses() {
+        val cleanProto = ProtoWireCodec.encodeFields(mapOf(1 to 19308563698L, 8 to ("eyJhbGciOi." + "a".repeat(48))))
+        assertNull(ProtoWireCodec.detectMajorLoginBan(cleanProto))
+
+        val bannedByCode = ProtoWireCodec.encodeFields(mapOf(1 to 0L, 2 to 8L))
+        assertTrue(ProtoWireCodec.detectMajorLoginBan(bannedByCode)?.contains("status=8") == true)
+
+        val bannedByText = "ERR: Account banned by protection bypass".toByteArray()
+        assertTrue(ProtoWireCodec.detectMajorLoginBan(bannedByText)?.contains("protection bypass") == true)
     }
 
     @Test
@@ -216,37 +372,36 @@ class SrTermHostUnitTest {
         val (bdLoginEnc, bdDataEnc) = GarenaPacketCodec.buildLoginAndDataPayloads(
             accessToken = "acc_tok",
             openId = "open_id_bd",
-            gameVersion = "1.132.21",
-            langCode = "bn",
+            gameVersion = "1.134.14",
+            langCode = "en",
             region = "BD",
             clientIp = "103.145.210.12",
             deviceId = "Google|bd-123",
-            vercfgSign = "1.ca0297f5195a4bdf"
+            vercfgSign = "1.7808b26c4b1c200c"
         )
         val bdFields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(bdLoginEnc))
-        assertFalse(bdFields.containsKey(26))
-        assertEquals(1666L, bdFields[12])
-        assertEquals(750L, bdFields[13])
-        assertEquals("1.ca0297f5195a4bdf", String(bdFields[107] as ByteArray))
-
-        val bdDataFields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(bdDataEnc))
-        assertEquals("0", String(bdDataFields[99] as ByteArray))
-        assertEquals(1L, bdDataFields[103])
+        assertEquals("BD", String(bdFields[26] as ByteArray))
+        assertEquals("HONOR LGN-LX2", String(bdFields[25] as ByteArray))
+        assertEquals(1610L, bdFields[12])
+        assertEquals(720L, bdFields[13])
+        assertEquals("1.7808b26c4b1c200c", String(bdFields[107] as ByteArray))
+        assertArrayEquals(bdLoginEnc, bdDataEnc)
 
         val (indLoginEnc, _) = GarenaPacketCodec.buildLoginAndDataPayloads(
             accessToken = "acc_tok_in",
             openId = "open_id_in",
-            gameVersion = "1.134.21",
-            langCode = "hi",
+            gameVersion = "1.134.14",
+            langCode = "en",
             region = "IND",
             clientIp = "103.212.144.20",
             deviceId = "Google|ind-123",
-            vercfgSign = "1.763c4ba554933976"
+            vercfgSign = "1.6168622e0868ddbd"
         )
         val indFields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(indLoginEnc))
         assertEquals("IND", String(indFields[26] as ByteArray))
+        assertEquals("samsung SM-A155F", String(indFields[25] as ByteArray))
         assertTrue(String(indFields[74] as ByteArray).contains("com.garena.game.ffi"))
-        assertEquals("1.763c4ba554933976", String(indFields[107] as ByteArray))
+        assertEquals("1.6168622e0868ddbd", String(indFields[107] as ByteArray))
     }
 
     @Test

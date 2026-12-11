@@ -303,7 +303,7 @@ fun AuthScreen(
                             color = NeonCyan
                         )
                         Text(
-                            text = "• Automatic Proxy Routing + Garena Guest Engine",
+                            text = "• Direct TLS Bypass + Garena Guest Engine",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )

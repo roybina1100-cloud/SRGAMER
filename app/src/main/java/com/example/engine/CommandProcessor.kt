@@ -32,6 +32,7 @@ class CommandProcessor(
                 onLog("  ls                  - check encrypted vault modules", LogSeverity.INFO)
                 onLog("  pip list            - verify requirements & runtime modules", LogSeverity.INFO)
                 onLog("  python <file.py>    - execute uploaded/bundled script module", LogSeverity.INFO)
+                onLog("  bypass <file.py>    - verify & run anti-ban / homor bypass", LogSeverity.INFO)
                 onLog("  accounts            - list verified guest accounts", LogSeverity.INFO)
                 onLog("  clans / glory       - show clan glory stats & history", LogSeverity.INFO)
                 onLog("  verify <KEY>        - activate a license key", LogSeverity.INFO)
@@ -90,7 +91,7 @@ class CommandProcessor(
             }
             "start", "run" -> {
                 val target = arg.takeIf { it.isNotBlank() }
-                if (target != null && target !in setOf("main.py", "br_engine.py")) {
+                if (target != null && !target.equals("main.py", true) && !target.equals("br_engine.py", true)) {
                     onRunStandaloneScript(target)
                 } else {
                     onStartRequested(target)
@@ -98,7 +99,7 @@ class CommandProcessor(
             }
             "python", "python3" -> {
                 val target = arg.ifBlank { null }
-                if (target != null && target !in setOf("main.py", "br_engine.py")) {
+                if (target != null && !target.equals("main.py", true) && !target.equals("br_engine.py", true)) {
                     onRunStandaloneScript(target)
                 } else {
                     onStartRequested(target ?: "main.py")
@@ -116,7 +117,7 @@ class CommandProcessor(
             "status" -> {
                 val keyState = if (isUnlocked) "KEY ACTIVE" else "KEY LOCKED"
                 onLog(
-                    "Status: $keyState | Region: ${config.region} | Bots: ${config.botCount} | Proxy: ${config.proxyMode}",
+                    "Status: $keyState | Region: ${config.region} | Bots: ${config.botCount} | Direct TLS",
                     LogSeverity.ACCENT
                 )
             }
