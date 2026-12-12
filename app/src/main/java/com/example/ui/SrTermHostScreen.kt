@@ -33,8 +33,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PlayArrow
@@ -43,6 +46,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.Monitor
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -50,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.LicenseManager
+import com.example.data.remote.AiUiState
 import com.example.engine.ConsoleLogLine
 import com.example.engine.LogSeverity
 import com.example.ui.theme.BorderSubtle
@@ -111,7 +117,10 @@ fun SrTermHostScreen(
     onOpenSettings: () -> Unit,
     onOpenAdminCenter: () -> Unit,
     onOpenLicenseDialog: () -> Unit,
-    onOpenHud: () -> Unit
+    onOpenHud: () -> Unit,
+    onToggleBypass: (Boolean) -> Unit,
+    onAiCheckAndStart: () -> Unit = {},
+    onDismissAiBanner: () -> Unit = {}
 ) {
     val density = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
@@ -151,7 +160,10 @@ fun SrTermHostScreen(
                     onWizardOptionSelected = onWizardOptionSelected,
                     onQuickMacroSelected = onQuickMacroSelected,
                     onOpenLicenseDialog = onOpenLicenseDialog,
-                    onOpenHud = onOpenHud
+                    onOpenHud = onOpenHud,
+                    onToggleBypass = onToggleBypass,
+                    onAiCheckAndStart = onAiCheckAndStart,
+                    onDismissAiBanner = onDismissAiBanner
                 )
 
                 ActionButtonsRow(
@@ -313,7 +325,10 @@ private fun LiveConsoleCard(
     onWizardOptionSelected: (String) -> Unit,
     onQuickMacroSelected: (String) -> Unit,
     onOpenLicenseDialog: () -> Unit,
-    onOpenHud: () -> Unit
+    onOpenHud: () -> Unit,
+    onToggleBypass: (Boolean) -> Unit,
+    onAiCheckAndStart: () -> Unit,
+    onDismissAiBanner: () -> Unit
 ) {
     val listState = rememberLazyListState()
     var consoleViewportHeightPx by remember { mutableIntStateOf(0) }
@@ -414,6 +429,18 @@ private fun LiveConsoleCard(
                 }
             }
 
+            AnimatedVisibility(visible = uiState.isPreparingStart) {
+                StartLoadingBanner(stageText = uiState.startLoadingStage)
+            }
+
+            AnimatedVisibility(visible = uiState.aiUiState !is AiUiState.Idle) {
+                AiPreflightBanner(
+                    aiState = uiState.aiUiState,
+                    onRetry = onAiCheckAndStart,
+                    onDismiss = onDismissAiBanner
+                )
+            }
+
             if (uiState.wizardOptions.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -449,42 +476,148 @@ private fun LiveConsoleCard(
                         }
                     }
                 }
-            } else if (uiState.adminPolicy.userPanelAiAssistant) {
+            } else {
+                val bypassOn = uiState.sandboxConfig.bypassEnabled
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(SurfaceElevated.copy(alpha = 0.45f))
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf(
-                        "run main.py" to "run main.py",
-                        "run guest_generator.py" to "guest_generator",
-                        "bypass homor_rudp.py" to "run bypass",
-                        "pip install -r requirements.txt" to "install deps"
-                    ).forEach { (cmd, label) ->
-                        Surface(
-                            modifier = Modifier
-                                .height(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onQuickMacroSelected(cmd) }
-                                .testTag("quick_macro_$label"),
-                            shape = RoundedCornerShape(10.dp),
-                            color = PillAmberBg,
-                            border = BorderStroke(1.dp, NeonAmber.copy(alpha = 0.7f))
+                    Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onToggleBypass(!bypassOn) }
+                            .testTag("bypass_status_pill"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (bypassOn) PillGreenBg else PillAmberBg,
+                        border = BorderStroke(1.dp, if (bypassOn) NeonGreen else NeonAmber)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 10.dp),
-                                contentAlignment = Alignment.Center
+                            Text(
+                                text = stringResource(if (bypassOn) R.string.bypass_on else R.string.bypass_off),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (bypassOn) NeonGreen else NeonAmber,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onAiCheckAndStart)
+                            .testTag("ai_check_start_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = PillCyanBg,
+                        border = BorderStroke(1.dp, NeonCyan)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                tint = NeonCyan,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.ai_check_start_pill),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onQuickMacroSelected("pip install -r requirements.txt") }
+                            .testTag("quick_macro_install_deps"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = PillCyanBg,
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.7f))
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "install deps",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onQuickMacroSelected("fix") }
+                            .testTag("quick_macro_fix"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = PillGreenBg,
+                        border = BorderStroke(1.dp, NeonGreen.copy(alpha = 0.75f))
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = stringResource(R.string.quick_macro_fix),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonGreen,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    if (uiState.adminPolicy.userPanelAiAssistant) {
+                        listOf(
+                            "run main.py" to "run main.py",
+                            "run guest_generator.py" to "guest_generator",
+                            "bypass homor_rudp.py" to "run bypass"
+                        ).forEach { (cmd, label) ->
+                            Surface(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onQuickMacroSelected(cmd) }
+                                    .testTag("quick_macro_$label"),
+                                shape = RoundedCornerShape(10.dp),
+                                color = PillAmberBg,
+                                border = BorderStroke(1.dp, NeonAmber.copy(alpha = 0.7f))
                             ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = NeonAmber,
-                                    maxLines = 1
-                                )
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = NeonAmber,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }
@@ -576,6 +709,215 @@ private fun LiveConsoleCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = NeonCyan,
                     maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StartLoadingBanner(stageText: String) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .testTag("start_loading_banner"),
+        shape = RoundedCornerShape(14.dp),
+        color = PillCyanBg,
+        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.85f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = NeonCyan
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = stageText.ifBlank { stringResource(R.string.start_decrypt_subtitle) },
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = NeonCyan,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = stringResource(R.string.start_decrypt_subtitle),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiPreflightBanner(
+    aiState: AiUiState,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (aiState is AiUiState.Idle) return
+
+    val accent = when (aiState) {
+        is AiUiState.Success -> NeonGreen
+        is AiUiState.Error -> NeonRed
+        else -> NeonCyan
+    }
+    val bg = when (aiState) {
+        is AiUiState.Success -> PillGreenBg
+        is AiUiState.Error -> PillRedBg
+        else -> PillCyanBg
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .testTag("ai_preflight_banner"),
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.85f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            when (aiState) {
+                is AiUiState.Loading -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = NeonCyan
+                    )
+                    Text(
+                        text = stringResource(R.string.ai_checking_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                is AiUiState.Streaming -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = NeonCyan
+                    )
+                    Text(
+                        text = aiState.statusText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                is AiUiState.Success -> {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = NeonGreen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ai_ready_prefix, aiState.report.modelUsed),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = NeonGreen,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = aiState.report.howItWorks,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Prefix: ${aiState.report.resolvedNickPrefix} • ${aiState.report.resolvedBioSummary} • Bypass ${if (aiState.report.recommendBypassOn) "ON" else "OFF"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                is AiUiState.Error -> {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ai_error_title),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = NeonRed,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = aiState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onRetry)
+                            .testTag("ai_retry_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = PillAmberBg,
+                        border = BorderStroke(1.dp, NeonAmber)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = stringResource(R.string.ai_retry_button),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonAmber,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                AiUiState.Idle -> Unit
+            }
+
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("ai_banner_dismiss_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.cd_ai_dismiss),
+                    tint = TextSecondary,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }

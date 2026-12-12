@@ -113,4 +113,48 @@ object VaultCipher {
             String(cipher.doFinal(ct), StandardCharsets.UTF_8)
         }.getOrDefault(encoded)
     }
+
+    /**
+     * Unwraps single or nested SRVT binary AES-256-GCM blobs and enc1: Base64 payloads
+     * completely in memory, returning (plaintextBytes, wasEncrypted).
+     */
+    fun decryptAnyToPlaintextBytes(rawBytes: ByteArray): Pair<ByteArray, Boolean> {
+        var current = rawBytes
+        var decryptedAny = false
+        repeat(6) {
+            if (isEncryptedBlob(current)) {
+                val next = runCatching { decryptBytes(current) }.getOrNull() ?: return current to decryptedAny
+                current = next
+                decryptedAny = true
+            } else {
+                val asText = runCatching { String(current, StandardCharsets.UTF_8) }.getOrNull()?.trim()
+                if (asText != null && asText.startsWith(STRING_PREFIX)) {
+                    val decoded = decryptText(asText)
+                    if (decoded != asText) {
+                        current = decoded.toByteArray(StandardCharsets.UTF_8)
+                        decryptedAny = true
+                    } else {
+                        return current to decryptedAny
+                    }
+                } else {
+                    return current to decryptedAny
+                }
+            }
+        }
+        return current to decryptedAny
+    }
+
+    fun decryptAnyText(rawText: String): Pair<String, Boolean> {
+        var current = rawText
+        var decryptedAny = false
+        repeat(6) {
+            val trimmed = current.trim()
+            if (!trimmed.startsWith(STRING_PREFIX)) return current to decryptedAny
+            val next = decryptText(trimmed)
+            if (next == trimmed) return current to decryptedAny
+            current = next
+            decryptedAny = true
+        }
+        return current to decryptedAny
+    }
 }

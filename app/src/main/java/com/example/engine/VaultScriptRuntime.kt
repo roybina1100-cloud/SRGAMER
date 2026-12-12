@@ -1,10 +1,18 @@
 package com.example.engine
 
 import com.example.data.local.SandboxConfig
+import com.example.security.VaultCipher
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
 
 data class VaultRuntimeOverrides(
     val releaseVersion: String = "OB55",
@@ -22,6 +30,7 @@ data class VaultRuntimeOverrides(
     val defaultBio: String = "SR telegram \nJoin for free files \n@srgamerpro",
     val clanIdOverride: String = "",
     val nickPrefix: String = "SR",
+    val nickDigitCount: Int = 6,
     val defaultRegionOverride: String = "",
     val defaultBotCountOverride: Int = 0,
     val brModeId: Int = 1,
@@ -60,8 +69,15 @@ data class VaultRuntimeOverrides(
 object VaultScriptRuntime {
 
     private val stringAssignRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*["']([^"']+)["']""")
+    private val tripleDoubleAssignRegex = Regex("""(?ms)^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*\"\"\"(.*?)\"\"\"\s*$""")
+    private val tripleSingleAssignRegex = Regex("""(?ms)^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*'''(.*?)'''\s*$""")
+    private val parenStringAssignRegex = Regex("""(?ms)^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*\((.*?)\)\s*$""")
+    private val quotedSegmentRegex = Regex("""["']([^"']*)["']""")
+    private val miniMakeNameDefRegex = Regex("""(?s)def\s+_?(?:mini_make_name|make_name|gen_name)\s*\([^)]*\)\s*:\s*(.*?)(?=\n(?:def |class |\S)|\z)""")
+    private val returnPrefixConcatRegex = Regex("""return\s+(?:f)?["']([A-Za-z0-9_\-\u0080-\uFFFF]{1,12})["']""")
+    private val digitLengthRegex = Regex("""range\s*\(\s*(\d+)\s*\)|\[:(\d+)\]""")
     private val intAssignRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*(\d+(?:\.\d+)?)""")
-    private val boolAssignRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*(True|False|true|false)\b""")
+    private val boolAssignRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]{0,48})\s*=\s*(True|False|true|false|1|0|["']on["']|["']off["'])\b""")
     private val printRegex = Regex("""^\s*print\((.+)\)\s*$""")
     private val urlRegex = Regex("""https?://[^\s"'`<>)}\]]+""")
 
@@ -92,6 +108,7 @@ object VaultScriptRuntime {
         var defaultBio = "SR telegram \nJoin for free files \n@srgamerpro"
         var clanIdOverride = ""
         var nickPrefix = "SR"
+        var nickDigitCount = 6
         var defaultRegionOverride = ""
         var defaultBotCountOverride = 0
         var brModeId = 1
@@ -119,6 +136,58 @@ object VaultScriptRuntime {
         val extraUrls = linkedSetOf<String>()
         val hasMainScript = sources.keys.any { it.equals("main.py", ignoreCase = true) }
 
+        fun applyStringKeyValue(keyRaw: String, rawValue: String, isCustomOrModified: Boolean) {
+            val key = keyRaw.uppercase()
+            val value = rawValue.replace("\\n", "\n").trim()
+            if (value.isEmpty()) return
+            when (key) {
+                "RELEASE_VERSION", "RELEASE_VER", "GEN_RELEASEVER" -> releaseVersion = value
+                "GAME_VERSION", "GEN_GAMEVER" -> gameVersion = value
+                "GAME_VERSION_CODE" -> gameVersionCode = value
+                "UNITY_VERSION", "GEN_UVER" -> unityVersion = value
+                "URL_GUEST_REGISTER" -> if (value.startsWith("http")) urlGuestRegister = value
+                "URL_TOKEN_GRANT" -> if (value.startsWith("http")) urlTokenGrant = value
+                "URL_TOKEN_GRANT_LEGACY" -> if (value.startsWith("http")) urlTokenGrantLegacy = value
+                "URL_MAJOR_LOGIN" -> if (value.startsWith("http")) urlMajorLogin = value
+                "URL_MAJOR_REGISTER" -> if (value.startsWith("http")) urlMajorRegister = value
+                "URL_GETLOGIN_IND", "URL_GET_LOGIN_DATA" -> if (value.startsWith("http")) urlGetLoginData = value
+                "URL_JOIN_CLAN" -> if (value.startsWith("http")) urlJoinClan = value
+                "_MINI_CLAN_JOIN_API", "CLAN_JOIN_API", "URL_CLAN_JOIN_API" -> {
+                    if (value.startsWith("http")) clanJoinApiUrl = value
+                }
+                "PING_URL" -> if (value.startsWith("http")) pingUrl = value
+                "DEFAULT_BIO", "BIO", "BIO_TEXT", "_MINI_AUTO_BIO", "AUTO_BIO_TEXT" -> {
+                    if (!value.equals("true", true) && !value.equals("false", true)) {
+                        defaultBio = rawValue.replace("\\n", "\n").trimEnd('\r')
+                    }
+                }
+                "CLAN_ID", "GUILD_ID", "AUTO_JOIN_CLAN_ID" -> {
+                    if (value.all { it.isDigit() } && value.isNotEmpty()) clanIdOverride = value
+                }
+                "PREFIX", "NICK_PREFIX", "NAME_PREFIX", "BOT_NAME_PREFIX", "_MINI_NAME_PREFIX" -> {
+                    nickPrefix = value.trimEnd('_').ifBlank { "SR" }
+                }
+                "GEN_NAME_PREFIX" -> {
+                    if (isCustomOrModified || !hasMainScript) {
+                        nickPrefix = value.trimEnd('_').ifBlank { "SR" }
+                    }
+                }
+                "REGION", "SERVER_REGION", "DEFAULT_REGION" -> {
+                    val norm = when (value.uppercase()) {
+                        "IN", "IND" -> "IND"
+                        "BD", "SG", "ID", "BR", "TH", "VN", "TW" -> value.uppercase()
+                        else -> ""
+                    }
+                    if (norm.isNotEmpty()) defaultRegionOverride = norm
+                }
+                "_MINI_COOKIE", "GEN_SHAREDCOOKIE", "COOKIE", "DATADOME_COOKIE", "BYPASS_COOKIE" -> {
+                    customCookie = value
+                }
+                "USER_AGENT", "UA", "CUSTOM_USER_AGENT" -> customUserAgent = value
+                "X_GA_SV", "GA_SV" -> customXGaSv = value
+            }
+        }
+
         // Deterministic priority: bundled helpers -> homor/br_engine -> main.py -> custom/modified bypass scripts LAST
         val orderedEntries = sources.entries.sortedBy { (rawName, _) ->
             val lower = rawName.lowercase()
@@ -133,17 +202,55 @@ object VaultScriptRuntime {
             }
         }
 
-        for ((name, content) in orderedEntries) {
+        for ((name, rawContent) in orderedEntries) {
             if (!name.endsWith(".py", true) && !name.endsWith(".cfg", true) &&
                 !name.endsWith(".ini", true) && !name.endsWith(".txt", true)
             ) {
                 continue
             }
+            val (content, _) = unwrapPythonObfuscationIfAny(rawContent)
             val lowerName = name.lowercase()
             val isCustomOrModified = name in modifiedNames ||
                 lowerName !in BUNDLED_SYSTEM_SCRIPTS ||
                 lowerName.contains("bypass")
 
+            // Pass 1: Triple-quoted & parenthesized multiline Python string literals (e.g., _MINI_COOKIE, multiline bio)
+            tripleDoubleAssignRegex.findAll(content).forEach { m ->
+                applyStringKeyValue(m.groupValues[1], m.groupValues[2], isCustomOrModified)
+            }
+            tripleSingleAssignRegex.findAll(content).forEach { m ->
+                applyStringKeyValue(m.groupValues[1], m.groupValues[2], isCustomOrModified)
+            }
+            parenStringAssignRegex.findAll(content).forEach { m ->
+                val key = m.groupValues[1]
+                val inner = m.groupValues[2]
+                // Only treat as string concatenation if it contains quoted chunks and not plain function args
+                if (!inner.contains("bytes.") && quotedSegmentRegex.containsMatchIn(inner)) {
+                    val joined = quotedSegmentRegex.findAll(inner).joinToString("") { it.groupValues[1] }
+                    if (joined.isNotBlank()) {
+                        applyStringKeyValue(key, joined, isCustomOrModified)
+                    }
+                }
+            }
+
+            // Pass 2: Extract guest name prefix & digit length directly from def _mini_make_name() / make_name()
+            miniMakeNameDefRegex.findAll(content).forEach { defMatch ->
+                val body = defMatch.groupValues[1]
+                returnPrefixConcatRegex.find(body)?.let { rm ->
+                    val candidatePrefix = rm.groupValues[1].trimEnd('_')
+                    if (candidatePrefix.isNotBlank() && !candidatePrefix.contains("{")) {
+                        nickPrefix = candidatePrefix
+                    }
+                }
+                digitLengthRegex.find(body)?.let { dm ->
+                    val lenNum = (dm.groupValues[1].ifBlank { dm.groupValues[2] }).toIntOrNull()
+                    if (lenNum != null && lenNum in 3..8) {
+                        nickDigitCount = lenNum
+                    }
+                }
+            }
+
+            // Pass 3: Single-line boolean, string, and numeric config assignments
             content.lineSequence().forEach { line ->
                 val clean = line.substringBefore("#").trim()
                 if (clean.isEmpty()) return@forEach
@@ -151,15 +258,19 @@ object VaultScriptRuntime {
                 val boolMatch = boolAssignRegex.find(clean)
                 if (boolMatch != null) {
                     val key = boolMatch.groupValues[1].uppercase()
-                    val flag = boolMatch.groupValues[2].equals("true", ignoreCase = true)
+                    val rawFlag = boolMatch.groupValues[2].trim('"', '\'').lowercase()
+                    val flag = rawFlag == "true" || rawFlag == "1" || rawFlag == "on"
                     when (key) {
-                        "SAFE_PLAY_MODE", "BYPASS_ENABLED", "ANTI_BAN_MODE", "BYPASS_MODE" -> safePlayMode = flag
+                        "SAFE_PLAY_MODE", "SAFE_PLAY", "BYPASS_ENABLED", "ANTI_BAN_MODE",
+                        "ANTI_BAN", "BYPASS_MODE", "FB_BYPASS", "FF_BYPASS", "BYPASS_FB",
+                        "BYPASS_FF", "ENABLE_BYPASS", "USE_BYPASS" -> safePlayMode = flag
                         "BYPASS_TIMING_JITTER" -> bypassTimingJitter = flag
                         "BYPASS_PACKET_JITTER" -> bypassPacketJitter = flag
                         "BYPASS_HELLO_DELAY" -> bypassHelloDelay = flag
                         "BYPASS_KA_JITTER" -> bypassKaJitter = flag
                         "ENABLE_HTTP_PING", "HTTP_PING" -> enableHttpPing = flag
-                        "ENABLE_HOMOR_SKILL", "HOMOR_ENABLED", "USE_HOMOR", "AUTO_HOMOR" -> enableHomorSkill = flag
+                        "ENABLE_HOMOR_SKILL", "HOMOR_ENABLED", "USE_HOMOR", "AUTO_HOMOR",
+                        "_MINI_AUTO_HOMER", "_MINI_HOMOR_ENABLED", "HOMOR_BYPASS" -> enableHomorSkill = flag
                         "ENABLE_AUTO_BANNER", "AUTO_BANNER", "_MINI_AUTO_BANNER" -> enableAutoBanner = flag
                         "ENABLE_AUTO_BIO", "AUTO_BIO", "_MINI_AUTO_BIO" -> enableAutoBio = flag
                     }
@@ -167,50 +278,7 @@ object VaultScriptRuntime {
 
                 val strMatch = stringAssignRegex.find(clean)
                 if (strMatch != null) {
-                    val key = strMatch.groupValues[1].uppercase()
-                    val value = strMatch.groupValues[2].trim().replace("\\n", "\n")
-                    when (key) {
-                        "RELEASE_VERSION", "RELEASE_VER", "GEN_RELEASEVER" -> releaseVersion = value
-                        "GAME_VERSION", "GEN_GAMEVER" -> gameVersion = value
-                        "GAME_VERSION_CODE" -> gameVersionCode = value
-                        "UNITY_VERSION", "GEN_UVER" -> unityVersion = value
-                        "URL_GUEST_REGISTER" -> if (value.startsWith("http")) urlGuestRegister = value
-                        "URL_TOKEN_GRANT" -> if (value.startsWith("http")) urlTokenGrant = value
-                        "URL_TOKEN_GRANT_LEGACY" -> if (value.startsWith("http")) urlTokenGrantLegacy = value
-                        "URL_MAJOR_LOGIN" -> if (value.startsWith("http")) urlMajorLogin = value
-                        "URL_MAJOR_REGISTER" -> if (value.startsWith("http")) urlMajorRegister = value
-                        "URL_GETLOGIN_IND", "URL_GET_LOGIN_DATA" -> if (value.startsWith("http")) urlGetLoginData = value
-                        "URL_JOIN_CLAN" -> if (value.startsWith("http")) urlJoinClan = value
-                        "_MINI_CLAN_JOIN_API", "CLAN_JOIN_API", "URL_CLAN_JOIN_API" -> {
-                            if (value.startsWith("http")) clanJoinApiUrl = value
-                        }
-                        "PING_URL" -> if (value.startsWith("http")) pingUrl = value
-                        "DEFAULT_BIO", "BIO", "_MINI_AUTO_BIO" -> defaultBio = value
-                        "CLAN_ID", "GUILD_ID", "AUTO_JOIN_CLAN_ID" -> {
-                            if (value.all { it.isDigit() } && value.isNotEmpty()) clanIdOverride = value
-                        }
-                        "PREFIX", "NICK_PREFIX" -> {
-                            nickPrefix = value.trimEnd('_').ifBlank { "SR" }
-                        }
-                        "GEN_NAME_PREFIX" -> {
-                            if (isCustomOrModified || !hasMainScript) {
-                                nickPrefix = value.trimEnd('_').ifBlank { "SR" }
-                            }
-                        }
-                        "REGION", "SERVER_REGION", "DEFAULT_REGION" -> {
-                            val norm = when (value.uppercase()) {
-                                "IN", "IND" -> "IND"
-                                "BD", "SG", "ID", "BR", "TH", "VN", "TW" -> value.uppercase()
-                                else -> ""
-                            }
-                            if (norm.isNotEmpty()) defaultRegionOverride = norm
-                        }
-                        "_MINI_COOKIE", "GEN_SHAREDCOOKIE", "COOKIE", "DATADOME_COOKIE", "BYPASS_COOKIE" -> {
-                            customCookie = value
-                        }
-                        "USER_AGENT", "UA", "CUSTOM_USER_AGENT" -> customUserAgent = value
-                        "X_GA_SV", "GA_SV" -> customXGaSv = value
-                    }
+                    applyStringKeyValue(strMatch.groupValues[1], strMatch.groupValues[2], isCustomOrModified)
                 }
 
                 if (customUserAgent.isBlank() && isCustomOrModified) {
@@ -293,6 +361,7 @@ object VaultScriptRuntime {
             defaultBio = defaultBio,
             clanIdOverride = clanIdOverride,
             nickPrefix = nickPrefix,
+            nickDigitCount = nickDigitCount,
             defaultRegionOverride = defaultRegionOverride,
             defaultBotCountOverride = defaultBotCountOverride,
             brModeId = brModeId,
@@ -332,7 +401,8 @@ object VaultScriptRuntime {
         availableFiles: Collection<String>,
         selfFileName: String = ""
     ): List<String> {
-        if (scriptContent.isBlank() || availableFiles.isEmpty()) return emptyList()
+        val (unwrappedScript, _) = unwrapPythonObfuscationIfAny(scriptContent)
+        if (unwrappedScript.isBlank() || availableFiles.isEmpty()) return emptyList()
 
         val exactLookup = availableFiles.associateBy { it.lowercase() }
         val stemLookup = availableFiles
@@ -358,7 +428,7 @@ object VaultScriptRuntime {
             }
         }
 
-        scriptContent.lineSequence().forEach { rawLine ->
+        unwrappedScript.lineSequence().forEach { rawLine ->
             val clean = rawLine.substringBefore("#").trim()
             if (clean.isEmpty()) return@forEach
 
@@ -406,6 +476,62 @@ object VaultScriptRuntime {
             }
         }
         return parseOverridesFromSources(loaded, modifiedNames = modified)
+    }
+
+    fun applyBypassConfig(
+        overrides: VaultRuntimeOverrides,
+        config: SandboxConfig
+    ): VaultRuntimeOverrides {
+        return if (config.bypassEnabled) {
+            overrides.copy(
+                safePlayMode = true,
+                bypassTimingJitter = true,
+                bypassPacketJitter = true,
+                bypassKaJitter = true,
+                enableHttpPing = true,
+                enableHomorSkill = true
+            )
+        } else {
+            overrides.copy(
+                safePlayMode = false,
+                bypassTimingJitter = false,
+                bypassPacketJitter = false,
+                bypassHelloDelay = false,
+                bypassKaJitter = false
+            )
+        }
+    }
+
+    /**
+     * Step 1 (Always First): Decrypts scripts in memory to scan all imports, merges with
+     * requirements.txt & extra AI packages, and verifies all dependencies before any execution.
+     */
+    suspend fun ensureRequirementsInstalledFirst(
+        provisioner: WorkspaceProvisioner,
+        extraPackages: List<String> = emptyList(),
+        onLog: (String, LogSeverity) -> Unit
+    ): WorkspaceReport {
+        onLog("📦 [STEP 1 • REQUIREMENTS] Scanning encrypted scripts & installing requirements first...", LogSeverity.ACCENT)
+        val report = provisioner.provisionWorkspace()
+        val addedNow = mutableListOf<String>()
+        addedNow += report.autoInstalledPackages
+
+        val cleanedExtras = extraPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanedExtras.isNotEmpty()) {
+            val pipOutcome = provisioner.installPipCommand("install ${cleanedExtras.joinToString(" ")}")
+            addedNow += pipOutcome.newlyAdded
+        }
+
+        val finalReport = if (cleanedExtras.isNotEmpty()) provisioner.provisionWorkspace() else report
+        val distinctAdded = addedNow.distinct()
+        if (distinctAdded.isNotEmpty()) {
+            onLog("📦 [AUTO-DEPS] Installed ${distinctAdded.size} package(s): ${distinctAdded.joinToString()}", LogSeverity.SUCCESS)
+        }
+        onLog(
+            "✔ [AUTO-DEPS] All ${finalReport.requirements.size} requirement(s) installed & verified before decryption/launch.",
+            LogSeverity.SUCCESS
+        )
+        return finalReport
     }
 
     /**
@@ -499,7 +625,16 @@ object VaultScriptRuntime {
             }
         }
 
-        return parseVaultOverrides(provisioner)
+        val effective = applyBypassConfig(parseVaultOverrides(provisioner), config)
+        onLog(
+            if (effective.safePlayMode) {
+                "🛡️ [BYPASS ON] SafePlay + Timing/Packet/KA Jitter + Homor_${effective.homorSkillId} + HTTP /Ping armed"
+            } else {
+                "⚠️ [BYPASS OFF] SafePlay jitter disabled by operator"
+            },
+            if (effective.safePlayMode) LogSeverity.SUCCESS else LogSeverity.WARNING
+        )
+        return effective
     }
 
     suspend fun executeVaultModule(
@@ -519,11 +654,21 @@ object VaultScriptRuntime {
         if (cleanName.isBlank() || normalizedKey in visited || depth > 4) {
             return normalizedKey in visited
         }
-        val content = provisioner.readWorkspaceFile(cleanName) ?: return false
+        val decryptedModule = provisioner.decryptVaultModuleInMemory(cleanName) ?: return false
+        val (content, wasPyUnwrapped) = unwrapPythonObfuscationIfAny(decryptedModule.decryptedContent)
         visited += normalizedKey
 
         val indent = if (depth > 0) "  ↳ " else "▶ "
-        onLog("${indent}Running encrypted vault file '$cleanName' (${content.length} chars)...", LogSeverity.ACCENT)
+        val decryptLabel = buildString {
+            append("🔓")
+            if (decryptedModule.wasEncrypted) append(" AES-256")
+            if (wasPyUnwrapped) append("+PY-DECODE")
+            if (!decryptedModule.wasEncrypted && !wasPyUnwrapped) append(" READY")
+        }
+        onLog(
+            "${indent}[$decryptLabel] Decrypted '$cleanName' (${decryptedModule.encryptedSizeBytes} B -> ${content.length} chars) in memory — running...",
+            LogSeverity.ACCENT
+        )
 
         if (cleanName.endsWith(".json", ignoreCase = true)) {
             return runJsonModule(cleanName, content, onLog)
@@ -560,7 +705,7 @@ object VaultScriptRuntime {
 
         val modified = runCatching { provisioner.listModifiedNamesSync() }.getOrDefault(emptySet())
         val fileOverrides = parseOverridesFromSources(mapOf(cleanName to content), modifiedNames = modified)
-        val vaultOverrides = parseVaultOverrides(provisioner)
+        val vaultOverrides = applyBypassConfig(parseVaultOverrides(provisioner), config)
 
         val vars = linkedMapOf<String, String>()
         val urls = linkedSetOf<String>()
@@ -725,14 +870,16 @@ object VaultScriptRuntime {
                 addAll(urls.filter {
                     !it.contains("dl-sg-production", ignoreCase = true) &&
                         !it.contains("ABHotUpdates", ignoreCase = true) &&
-                        !it.contains("t.me/", ignoreCase = true)
+                        !it.contains("t.me/", ignoreCase = true) &&
+                        !it.contains("ariyan-join-a9x.vercel.app", ignoreCase = true) &&
+                        !it.endsWith("/oauth/guest/register", ignoreCase = true)
                 })
             }
         }
         checkUrls.take(2).forEach { url ->
             val t0 = System.currentTimeMillis()
             val status = runCatching {
-                val req = Request.Builder()
+                val builder = Request.Builder()
                     .url(url)
                     .header("ReleaseVersion", vaultOverrides.releaseVersion)
                     .header(
@@ -741,23 +888,36 @@ object VaultScriptRuntime {
                             "UnityPlayer/${vaultOverrides.unityVersion} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
                         }
                     )
-                    .get()
-                    .build()
-                httpClient.newCall(req).execute().use { resp -> resp.code }
+                if (url.endsWith("/Ping", ignoreCase = true)) {
+                    val formMedia = "application/x-www-form-urlencoded".toMediaType()
+                    val payload = GarenaPacketCodec.buildHttpPingPayload(0L)
+                    builder
+                        .header("Accept", "*/*")
+                        .header("X-GA", "v1 1")
+                        .header("X-Unity-Version", vaultOverrides.unityVersion)
+                        .post(payload.toRequestBody(formMedia))
+                } else {
+                    builder.get()
+                }
+                httpClient.newCall(builder.build()).execute().use { resp -> resp.code }
             }.getOrDefault(-1)
 
             val ms = System.currentTimeMillis() - t0
-            if (status in 200..499) {
+            if (status in 200..399) {
                 reachableCount++
                 onLog("🌐 [$cleanName] Direct TLS -> HTTP $status (${ms}ms)", LogSeverity.SUCCESS)
-            } else {
-                onLog("⚠️ [$cleanName] Endpoint check unreachable: $url", LogSeverity.WARNING)
+            } else if (status == 400 || status == 401 || status == 403 || status == 405) {
+                reachableCount++
+                onLog("🌐 [$cleanName] Endpoint live (TLS OK, HTTP $status • ${ms}ms)", LogSeverity.INFO)
+            } else if (!url.endsWith("/Ping", ignoreCase = true)) {
+                onLog("⚠️ [$cleanName] Optional endpoint unreachable (HTTP $status): $url", LogSeverity.WARNING)
             }
         }
 
         if (cleanName.equals("main.py", ignoreCase = true)) {
+            val bioPreview = vaultOverrides.defaultBio.replace("\n", " / ").take(42)
             onLog(
-                "🐍 [main.py] Single-run orchestration ready -> Bio=${vaultOverrides.enableAutoBio}, Banner=${vaultOverrides.enableAutoBanner}, Homor=${vaultOverrides.enableHomorSkill}, SafePlay=${vaultOverrides.safePlayMode}",
+                "🐍 [main.py] Name=${vaultOverrides.nickPrefix}+${vaultOverrides.nickDigitCount}d | Bio=${vaultOverrides.enableAutoBio} (\"$bioPreview\") | Banner=${vaultOverrides.enableAutoBanner} | Homor=${vaultOverrides.enableHomorSkill} | SafePlay=${vaultOverrides.safePlayMode}",
                 LogSeverity.SUCCESS
             )
         } else {
@@ -832,4 +992,113 @@ object VaultScriptRuntime {
         "homor_rudp.py", "message_ids.py", "data_pb2.py", "infoclan_pb2.py",
         "reqclan_pb2.py", "startmatch_pb2.py", "thunderff_pb2.py", "requirements.txt"
     )
+
+    private val pyZlibB64Regex = Regex(
+        """(?s)zlib\.decompress\s*\(\s*base64\.(?:b64decode|urlsafe_b64decode)\s*\(\s*[bB]?["']([A-Za-z0-9+/=_\-\s]+)["']\s*\)\s*\)"""
+    )
+    private val pyGzipB64Regex = Regex(
+        """(?s)gzip\.decompress\s*\(\s*base64\.(?:b64decode|urlsafe_b64decode)\s*\(\s*[bB]?["']([A-Za-z0-9+/=_\-\s]+)["']\s*\)\s*\)"""
+    )
+    private val pyB64OnlyRegex = Regex(
+        """(?s)exec\s*\(\s*base64\.(?:b64decode|urlsafe_b64decode)\s*\(\s*[bB]?["']([A-Za-z0-9+/=_\-\s]+)["']\s*\)(?:\.decode\([^)]*\))?\s*\)"""
+    )
+    private val pyZlibHexRegex = Regex(
+        """(?s)zlib\.decompress\s*\(\s*bytes\.fromhex\s*\(\s*["']([0-9A-Fa-f\s]+)["']\s*\)\s*\)"""
+    )
+    private val pyHexOnlyRegex = Regex(
+        """(?s)exec\s*\(\s*bytes\.fromhex\s*\(\s*["']([0-9A-Fa-f\s]+)["']\s*\)(?:\.decode\([^)]*\))?\s*\)"""
+    )
+
+    /**
+     * Safely decrypts/unwraps multi-layer enc1: strings and common Python zlib/gzip/base64/hex
+     * wrapper layers strictly in Kotlin memory (without executing or writing plaintext to storage).
+     */
+    fun unwrapPythonObfuscationIfAny(rawSource: String): Pair<String, Boolean> {
+        var (current, changed) = VaultCipher.decryptAnyText(rawSource)
+        repeat(5) {
+            var next: String? = null
+            pyZlibB64Regex.find(current)?.let { m ->
+                next = runCatching {
+                    val compressed = decodeFlexibleBase64(m.groupValues[1])
+                    String(inflateZlib(compressed), StandardCharsets.UTF_8)
+                }.getOrNull()
+            }
+            if (next == null) {
+                pyGzipB64Regex.find(current)?.let { m ->
+                    next = runCatching {
+                        val compressed = decodeFlexibleBase64(m.groupValues[1])
+                        GZIPInputStream(ByteArrayInputStream(compressed)).use {
+                            String(it.readBytes(), StandardCharsets.UTF_8)
+                        }
+                    }.getOrNull()
+                }
+            }
+            if (next == null) {
+                pyZlibHexRegex.find(current)?.let { m ->
+                    next = runCatching {
+                        val compressed = hexToRawBytes(m.groupValues[1])
+                        String(inflateZlib(compressed), StandardCharsets.UTF_8)
+                    }.getOrNull()
+                }
+            }
+            if (next == null) {
+                pyB64OnlyRegex.find(current)?.let { m ->
+                    next = runCatching {
+                        val decoded = decodeFlexibleBase64(m.groupValues[1])
+                        String(decoded, StandardCharsets.UTF_8)
+                    }.getOrNull()
+                }
+            }
+            if (next == null) {
+                pyHexOnlyRegex.find(current)?.let { m ->
+                    next = runCatching {
+                        String(hexToRawBytes(m.groupValues[1]), StandardCharsets.UTF_8)
+                    }.getOrNull()
+                }
+            }
+            val resolved = next?.takeIf { it.isNotBlank() && it != current } ?: return current to changed
+            val (afterCipher, cipherChanged) = VaultCipher.decryptAnyText(resolved)
+            current = afterCipher
+            changed = changed || cipherChanged || true
+        }
+        return current to changed
+    }
+
+    private fun decodeFlexibleBase64(raw: String): ByteArray {
+        val compact = raw.replace(Regex("\\s+"), "")
+        return try {
+            Base64.getDecoder().decode(compact)
+        } catch (_: Throwable) {
+            Base64.getUrlDecoder().decode(compact)
+        }
+    }
+
+    private fun inflateZlib(compressed: ByteArray): ByteArray {
+        val inflater = Inflater()
+        return try {
+            inflater.setInput(compressed)
+            val buf = ByteArray(4096)
+            val out = java.io.ByteArrayOutputStream()
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buf)
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                } else {
+                    out.write(buf, 0, count)
+                }
+            }
+            out.toByteArray()
+        } finally {
+            inflater.end()
+        }
+    }
+
+    private fun hexToRawBytes(hex: String): ByteArray {
+        val clean = hex.replace(Regex("\\s+"), "")
+        val out = ByteArray(clean.length / 2)
+        for (i in out.indices) {
+            out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
 }

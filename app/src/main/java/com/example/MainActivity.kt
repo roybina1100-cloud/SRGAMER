@@ -25,6 +25,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.remote.FirebaseManager
 import com.example.data.remote.FirestoreRepository
+import com.example.data.remote.configureAppCheck
 import com.example.engine.LogSeverity
 import com.example.ui.AdminAuthGateDialog
 import com.example.ui.AdminControlCenterScreen
@@ -62,6 +63,7 @@ internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         FirebaseManager.initialize(this)
         FirebaseManager.logEvent(this, "app_open", mapOf("entry" to "direct"))
         enableEdgeToEdge(
@@ -265,7 +267,13 @@ private fun HostScreenContent(
                 onOpenSettings = vm::openSettings,
                 onOpenAdminCenter = vm::openAdminCenterDirectly,
                 onOpenLicenseDialog = vm::openLicenseDialog,
-                onOpenHud = vm::openHud
+                onOpenHud = vm::openHud,
+                onToggleBypass = vm::toggleBypassMode,
+                onAiCheckAndStart = {
+                    ensureNotificationPermission()
+                    vm.runAiPreflightAndAutoStart(autoStartAfterCheck = true)
+                },
+                onDismissAiBanner = vm::dismissAiBanner
             )
         }
     }

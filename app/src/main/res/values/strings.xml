@@ -72,6 +72,10 @@
     <string name="settings_guild_id_label">Target Guild ID</string>
     <string name="settings_auto_recover_label">Auto-Fallback to Verified Pool</string>
     <string name="settings_auto_recover_desc">Automatically recover with bundled accounts if Garena rate-limits registration</string>
+    <string name="settings_bypass_label">Anti-Ban Bypass Engine</string>
+    <string name="settings_bypass_desc">Enable SafePlay timing jitter, packet jitter, HTTP Ping, and Homor role sync</string>
+    <string name="bypass_on">BYPASS ON</string>
+    <string name="bypass_off">BYPASS OFF</string>
     <string name="settings_workspace_files_label">Bundled Workspace &amp; Requirements</string>
     <string name="settings_admin_access_button">Admin Control Center</string>
     <string name="settings_save_button">SAVE CONFIG</string>
@@ -140,4 +144,14 @@
     <string name="auth_sign_out">Sign Out</string>
     <string name="auth_connect_google">Connect Google</string>
     <string name="auth_local_mode">Realtime DB Active • Local Mode</string>
+
+    <!-- AI Preflight & Auto-Start -->
+    <string name="ai_check_start_pill">AI Check &amp; Start</string>
+    <string name="ai_checking_title">AI inspecting scripts &amp; installing dependencies...</string>
+    <string name="ai_ready_prefix">AI Verified • %1$s</string>
+    <string name="ai_error_title">AI Check Error</string>
+    <string name="ai_retry_button">Retry AI</string>
+    <string name="cd_ai_dismiss">Dismiss AI banner</string>
+    <string name="quick_macro_fix">fix</string>
+    <string name="start_decrypt_subtitle">Decrypt Start → Requirements → In-Memory Decrypt</string>
 </resources>

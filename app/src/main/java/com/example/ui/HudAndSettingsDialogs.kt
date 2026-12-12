@@ -80,6 +80,7 @@ fun SettingsConfigDialog(
     var botCount by remember { mutableIntStateOf(currentConfig.botCount) }
     var guildId by remember { mutableStateOf(currentConfig.guildId) }
     var autoFallback by remember { mutableStateOf(currentConfig.autoFallback) }
+    var bypassEnabled by remember { mutableStateOf(currentConfig.bypassEnabled) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -187,6 +188,33 @@ fun SettingsConfigDialog(
                     )
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_bypass_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_bypass_desc),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = bypassEnabled,
+                        onCheckedChange = { bypassEnabled = it },
+                        modifier = Modifier.testTag("settings_bypass_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = NeonGreen,
+                            checkedTrackColor = PillGreenBg
+                        )
+                    )
+                }
+
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = SurfaceConsole,
@@ -219,7 +247,8 @@ fun SettingsConfigDialog(
                                 region = region,
                                 botCount = botCount,
                                 guildId = guildId.ifBlank { "3057112074" },
-                                autoFallback = autoFallback
+                                autoFallback = autoFallback,
+                                bypassEnabled = bypassEnabled
                             )
                         )
                     },

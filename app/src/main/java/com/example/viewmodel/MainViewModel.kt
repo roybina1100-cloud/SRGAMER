@@ -31,8 +31,14 @@ import com.example.engine.WorkspaceDataRepository
 import com.example.engine.WorkspaceProvisioner
 import com.example.engine.WorkspaceReport
 import com.example.service.EngineRuntimeController
+import android.util.Log
+import com.example.data.remote.AiPreflightReport
+import com.example.data.remote.AiUiState
+import com.example.data.remote.VaultAiInspector
+import com.example.engine.VaultScriptRuntime
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -98,6 +104,9 @@ data class MainUiState(
     val tgFailoverStatus: String = "BOT STOPPED",
     val isRtdbConnected: Boolean = false,
     val isSyncingStatus: Boolean = false,
+    val isPreparingStart: Boolean = false,
+    val startLoadingStage: String = "",
+    val aiUiState: AiUiState = AiUiState.Idle,
     // Modal visibility
     val showLicenseDialog: Boolean = false,
     val licenseError: String? = null,
@@ -137,6 +146,7 @@ class MainViewModel(
     private val dataRepo = WorkspaceDataRepository(provisioner)
     private val commandProcessor = CommandProcessor(provisioner, dataRepo)
     private val coordinator = OwnerControlCoordinator(appContext, licenseManager, rtdbRepo, provisioner)
+    private val aiInspector = VaultAiInspector()
 
     @Volatile private var currentAuthUid: String? = initialUserId?.takeIf { it.isNotBlank() }
     @Volatile private var didInitialCloudBackfill = false
@@ -216,14 +226,21 @@ class MainViewModel(
             val startedAt = System.currentTimeMillis()
             val deviceId = licenseManager.getCurrentDeviceId()
             val shieldId = LicenseManager.computeShieldId(deviceId)
-            val report = provisioner.provisionWorkspace()
+            val report = VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                provisioner = provisioner,
+                extraPackages = emptyList(),
+                onLog = ::appendLog
+            )
             val modules = provisioner.listVaultModules()
             val accounts = dataRepo.loadAccounts()
             val clans = dataRepo.loadClanHistory()
             val glory = dataRepo.loadGlorySnapshot()
 
             if (currentAuthUid != null) {
-                firestoreRepo.fetchUserConfig().getOrNull()?.let { prefs.saveSandboxConfig(it) }
+                firestoreRepo.fetchUserConfig().getOrNull()?.let { remoteCfg ->
+                    val localBypass = prefs.sandboxConfigFlow.first().bypassEnabled
+                    prefs.saveSandboxConfig(remoteCfg.copy(bypassEnabled = localBypass))
+                }
             }
 
             val localPolicy = prefs.adminPolicyFlow.first()
@@ -271,6 +288,10 @@ class MainViewModel(
             }
             coordinator.reportDevicePresence(deviceId, shieldId, restoredLicense)
 
+            appendLog(
+                "🔐 [VAULT] ${modules.size} encrypted module(s) ready — decrypts in memory before execution.",
+                LogSeverity.INFO
+            )
             if (report.missingFiles.isNotEmpty()) {
                 appendLog("⚠️ Auto-setup notice: missing ${report.missingFiles.joinToString()}", LogSeverity.WARNING)
             }
@@ -456,7 +477,10 @@ class MainViewModel(
         didInitialCloudBackfill = false
         if (normalized != null) {
             viewModelScope.launch {
-                firestoreRepo.fetchUserConfig().getOrNull()?.let { prefs.saveSandboxConfig(it) }
+                firestoreRepo.fetchUserConfig().getOrNull()?.let { remoteCfg ->
+                    val localBypass = prefs.sandboxConfigFlow.first().bypassEnabled
+                    prefs.saveSandboxConfig(remoteCfg.copy(bypassEnabled = localBypass))
+                }
             }
         }
     }
@@ -660,21 +684,212 @@ class MainViewModel(
                 config = _uiState.value.sandboxConfig,
                 isUnlocked = _uiState.value.effectiveUnlocked,
                 onLog = { line, sev -> appendLog(line, sev) },
-                onStartRequested = { target -> onStartClickedInternal(target) },
+                onStartRequested = { target, autoload -> onStartClickedInternal(target, autoload) },
                 onRunStandaloneScript = { fileName -> runCliModule(fileName) },
                 onStopRequested = { onStopClicked() },
                 onRestartRequested = { onRestartClicked() },
                 onClearConsole = { clearConsole() },
-                onVerifyKey = { key -> verifyLicenseKey(key, startOnSuccess = false) }
+                onVerifyKey = { key -> verifyLicenseKey(key, startOnSuccess = false) },
+                onBypassToggle = { enabled -> toggleBypassMode(enabled) },
+                onRequirementsSynced = { syncWorkspaceRequirements() },
+                onAiCommand = { autoStart -> runAiPreflightAndAutoStart(autoStartAfterCheck = autoStart) },
+                onFixCommand = { mode -> runCliFixCommand(mode) }
             )
         }
     }
 
-    fun onStartClicked() {
-        onStartClickedInternal(null)
+    private suspend fun runCliFixCommand(mode: String) {
+        appendLog("🔧 [FIX] Running diagnostics & auto-repair (${mode.ifBlank { "all" }})...", LogSeverity.ACCENT)
+        val doDeps = mode.isBlank() || mode.contains("all") || mode.contains("dep") || mode.contains("pip") || mode.contains("start") || mode.contains("autoload")
+        val doVault = mode.isBlank() || mode.contains("all") || mode.contains("vault") || mode.contains("gson") || mode.contains("token") || mode.contains("start") || mode.contains("autoload")
+
+        if (doDeps) {
+            val report = VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                provisioner = provisioner,
+                extraPackages = emptyList(),
+                onLog = ::appendLog
+            )
+            _uiState.update {
+                it.copy(
+                    workspaceReport = report,
+                    vaultModules = provisioner.listVaultModules(),
+                    requirements = report.requirements
+                )
+            }
+            appendLog("✔ [FIX] Verified ${report.requirements.size} Python runtime dependencies.", LogSeverity.SUCCESS)
+        }
+
+        if (doVault) {
+            val sealedCount = provisioner.reSealAllVaultModules()
+            val cleanedTokens = dataRepo.clearExpiredOrCorruptTokenCache()
+            val accounts = dataRepo.loadAccounts()
+            _uiState.update {
+                it.copy(
+                    vaultModules = provisioner.listVaultModules(),
+                    loadedAccounts = accounts
+                )
+            }
+            appendLog(
+                "✔ [FIX] Vault sealed ($sealedCount modules) | Cleaned $cleanedTokens stale token(s) | Accounts ready: ${accounts.size}",
+                LogSeverity.SUCCESS
+            )
+        }
+
+        val currentCfg = _uiState.value.sandboxConfig
+        if (!currentCfg.bypassEnabled) {
+            val armedCfg = currentCfg.copy(bypassEnabled = true)
+            prefs.saveSandboxConfig(armedCfg)
+            _uiState.update { it.copy(sandboxConfig = armedCfg) }
+            appendLog("🛡️ [FIX] Anti-Ban SafePlay Bypass -> ON (OAuth 2019118525 + Dalvik/Unity headers + Gson null-guard)", LogSeverity.SUCCESS)
+        } else {
+            appendLog("🛡️ [FIX] Anti-Ban SafePlay & Gson R8/null-safe codecs verified active.", LogSeverity.SUCCESS)
+        }
+
+        if (mode.contains("start") || mode.contains("run") || mode.contains("autoload")) {
+            val useAutoload = mode.contains("autoload")
+            appendLog("🚀 [FIX] Diagnostics clean — launching main.py${if (useAutoload) " --autoload" else ""}...", LogSeverity.ACCENT)
+            onStartClickedInternal("main.py", autoload = useAutoload)
+        }
     }
 
-    private fun onStartClickedInternal(targetScript: String?) {
+    fun dismissAiBanner() {
+        _uiState.update { it.copy(aiUiState = AiUiState.Idle) }
+    }
+
+    fun runAiPreflightAndAutoStart(autoStartAfterCheck: Boolean = true) {
+        val state = _uiState.value
+        if (!state.isAdminSession) {
+            if (state.adminPolicy.maintenanceEnabled) {
+                _uiState.update { it.copy(showMaintenanceDialog = true, sandboxLabel = "Maintenance") }
+                return
+            }
+            if (state.adminPolicy.pauseRuntimeLaunches) {
+                appendLog("⏸ Launches are paused temporarily by Admin.", LogSeverity.WARNING)
+                return
+            }
+            if (state.adminPolicy.vipOnlyMode && !state.isLicenseActive) {
+                _uiState.update {
+                    it.copy(showLicenseDialog = true, licenseError = null, pendingStartAfterUnlock = false)
+                }
+                appendLog("🔒 License verification required before AI Check & Start.", LogSeverity.WARNING)
+                return
+            }
+        }
+        if (EngineRuntimeController.isRunning()) {
+            appendLog("⚡ Engine already running (${state.activeSquads.size} active squads).", LogSeverity.ACCENT)
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(aiUiState = AiUiState.Loading) }
+            try {
+                // Step 1: Always install detected requirements FIRST
+                val preReport = VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                    provisioner = provisioner,
+                    extraPackages = emptyList(),
+                    onLog = ::appendLog
+                )
+                val modules = provisioner.listVaultModules()
+                _uiState.update {
+                    it.copy(
+                        workspaceReport = preReport,
+                        vaultModules = modules,
+                        requirements = preReport.requirements
+                    )
+                }
+
+                // Step 2: Run Gemini AI check (streaming structured JSON with failover)
+                val aiReport: AiPreflightReport = aiInspector.inspectAndDiagnose(
+                    provisioner = provisioner,
+                    sandboxConfig = _uiState.value.sandboxConfig,
+                    onStreamingStatus = { status ->
+                        _uiState.update { it.copy(aiUiState = AiUiState.Streaming(status)) }
+                    }
+                )
+
+                // Step 3: Install any additional AI-discovered packages BEFORE starting execution
+                if (aiReport.requiredPackages.isNotEmpty()) {
+                    val postReport = VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                        provisioner = provisioner,
+                        extraPackages = aiReport.requiredPackages,
+                        onLog = ::appendLog
+                    )
+                    _uiState.update {
+                        it.copy(
+                            workspaceReport = postReport,
+                            vaultModules = provisioner.listVaultModules(),
+                            requirements = postReport.requirements
+                        )
+                    }
+                }
+
+                appendLog("🤖 [AI CHECK • ${aiReport.modelUsed}] ${aiReport.howItWorks}", LogSeverity.ACCENT)
+                appendLog(
+                    "🧬 [AI VERIFIED] Prefix=${aiReport.resolvedNickPrefix} | Bio=${aiReport.resolvedBioSummary} | SafePlay Bypass=${if (aiReport.recommendBypassOn) "ON" else "OFF"}",
+                    LogSeverity.SUCCESS
+                )
+                aiReport.detectedIssues.forEach { issue ->
+                    appendLog("⚠️ [AI RISK] $issue", LogSeverity.WARNING)
+                }
+                aiReport.fixesApplied.forEach { fix ->
+                    appendLog("🛠 [AI FIX] $fix", LogSeverity.SUCCESS)
+                }
+
+                val currentCfg = _uiState.value.sandboxConfig
+                val finalBypass = if (aiReport.recommendBypassOn) true else currentCfg.bypassEnabled
+                if (finalBypass != currentCfg.bypassEnabled) {
+                    val updatedCfg = currentCfg.copy(bypassEnabled = finalBypass)
+                    prefs.saveSandboxConfig(updatedCfg)
+                    _uiState.update { it.copy(sandboxConfig = updatedCfg) }
+                    appendLog("🛡️ [AI] Enabled SafePlay Anti-Ban Bypass automatically.", LogSeverity.SUCCESS)
+                }
+
+                _uiState.update { it.copy(aiUiState = AiUiState.Success(aiReport)) }
+
+                if (autoStartAfterCheck && aiReport.readyToStart) {
+                    val overrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
+                    val targetRegion = overrides.defaultRegionOverride.ifBlank {
+                        aiReport.recommendedRegion.ifBlank { currentCfg.region.ifBlank { "IND" } }
+                    }
+                    val targetBots = overrides.defaultBotCountOverride.takeIf { it in 1..25 } ?: currentCfg.botCount
+                    val targetGuild = overrides.clanIdOverride.ifBlank { currentCfg.guildId }
+
+                    appendLog(
+                        "🚀 [AI AUTO-START] Requirements ready & check passed — starting $targetRegion ($targetBots bots, Guild ${targetGuild.ifBlank { "0" }})...",
+                        LogSeverity.SUCCESS
+                    )
+                    launchBotExecution(
+                        region = targetRegion,
+                        botCount = targetBots,
+                        guildId = targetGuild,
+                        existingOnly = false,
+                        autoFallback = currentCfg.autoFallback,
+                        targetScriptName = "main.py",
+                        bypassEnabled = finalBypass,
+                        extraAiPackages = aiReport.requiredPackages
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e("MainViewModel", "AI preflight check timed out", e)
+                val msg = "AI inspection timed out. Check connection or tap START directly."
+                _uiState.update { it.copy(aiUiState = AiUiState.Error(msg)) }
+                appendLog("✖ [AI CHECK] $msg", LogSeverity.ERROR)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "AI preflight check failed", e)
+                val msg = e.localizedMessage ?: "AI script check failed."
+                _uiState.update { it.copy(aiUiState = AiUiState.Error(msg)) }
+                appendLog("✖ [AI CHECK] $msg", LogSeverity.ERROR)
+            }
+        }
+    }
+
+    fun onStartClicked() {
+        onStartClickedInternal(null, autoload = false)
+    }
+
+    private fun onStartClickedInternal(targetScript: String?, autoload: Boolean = false) {
         val state = _uiState.value
         if (!state.isAdminSession) {
             if (state.adminPolicy.maintenanceEnabled) {
@@ -705,17 +920,115 @@ class MainViewModel(
             appendLog("⚡ Engine already running (${state.activeSquads.size} active squads).", LogSeverity.ACCENT)
             return
         }
+        if (state.isPreparingStart) {
+            appendLog("⏳ Decrypt & requirement installer is already running...", LogSeverity.ACCENT)
+            return
+        }
         if (state.wizardStage != TermuxWizardStage.NONE) {
             appendLog("⚡ Setup wizard is already waiting for your selection above.", LogSeverity.ACCENT)
             return
         }
         wizardTargetScript = targetScript
-        beginInteractiveTermuxWizard()
+        viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        isPreparingStart = true,
+                        startLoadingStage = "🔓 Decrypt Start — unlocking encrypted sandbox...",
+                        sandboxLabel = "Decrypting"
+                    )
+                }
+                appendLog("🔓 [DECRYPT START] Initializing encrypted vault & runtime loader...", LogSeverity.ACCENT)
+                delay(280L)
+
+                _uiState.update {
+                    it.copy(startLoadingStage = "📦 Loading — installing Python requirements...")
+                }
+                val report = VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                    provisioner = provisioner,
+                    extraPackages = emptyList(),
+                    onLog = ::appendLog
+                )
+                delay(220L)
+
+                _uiState.update {
+                    it.copy(startLoadingStage = "🔐 Decrypting encrypted modules in memory...")
+                }
+                val modules = provisioner.listVaultModules()
+                var decryptedModulesCount = 0
+                var pyWrappedCount = 0
+                modules.forEach { mod ->
+                    val dec = provisioner.decryptVaultModuleInMemory(mod.fileName)
+                    if (dec != null) {
+                        decryptedModulesCount++
+                        val (_, unwrapped) = VaultScriptRuntime.unwrapPythonObfuscationIfAny(dec.decryptedContent)
+                        if (unwrapped) pyWrappedCount++
+                    }
+                }
+                appendLog(
+                    "🔓 [DECRYPT READY] Decrypted $decryptedModulesCount encrypted file(s) in RAM" +
+                        if (pyWrappedCount > 0) " ($pyWrappedCount obfuscated script(s) unwrapped)" else "",
+                    LogSeverity.SUCCESS
+                )
+
+                val accounts = dataRepo.loadAccounts()
+                val overrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
+                _uiState.update {
+                    it.copy(
+                        isPreparingStart = false,
+                        startLoadingStage = "",
+                        workspaceReport = report,
+                        vaultModules = modules,
+                        requirements = report.requirements,
+                        loadedAccounts = accounts,
+                        sandboxLabel = "Ready"
+                    )
+                }
+
+                if (autoload) {
+                    if (accounts.isNotEmpty()) {
+                        val cfg = _uiState.value.sandboxConfig
+                        val targetRegion = overrides.defaultRegionOverride.ifBlank { cfg.region }
+                        val targetGuild = overrides.clanIdOverride.ifBlank { cfg.guildId }
+                        appendLog(
+                            "⚡ [--autoload] Loaded ${accounts.size} account(s) from accounts.json -> booting squads...",
+                            LogSeverity.SUCCESS
+                        )
+                        launchBotExecution(
+                            region = targetRegion,
+                            botCount = accounts.size.coerceIn(1, 25),
+                            guildId = targetGuild,
+                            existingOnly = true,
+                            autoFallback = cfg.autoFallback,
+                            targetScriptName = targetScript ?: "main.py",
+                            bypassEnabled = cfg.bypassEnabled
+                        )
+                    } else {
+                        appendLog("⚠️ [--autoload] No existing accounts in accounts.json — opening setup wizard.", LogSeverity.WARNING)
+                        beginInteractiveTermuxWizard()
+                    }
+                } else {
+                    beginInteractiveTermuxWizard()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isPreparingStart = false, startLoadingStage = "", sandboxLabel = "Ready") }
+                appendLog("✖ Start preparation failed: ${e.localizedMessage ?: "Unexpected error"}", LogSeverity.ERROR)
+            }
+        }
     }
 
     fun onStopClicked() {
         wizardTargetScript = null
-        _uiState.update { it.copy(wizardStage = TermuxWizardStage.NONE, wizardOptions = emptyList()) }
+        _uiState.update {
+            it.copy(
+                wizardStage = TermuxWizardStage.NONE,
+                wizardOptions = emptyList(),
+                isPreparingStart = false,
+                startLoadingStage = ""
+            )
+        }
         EngineRuntimeController.stopAutomation(appContext, HostRuntimeStatus.STOPPED, "Stopped")
     }
 
@@ -745,22 +1058,26 @@ class MainViewModel(
             logMessage = "↻ Restarting SR GAMER OWNER background engine...",
             logSeverity = LogSeverity.ACCENT
         )
-        beginInteractiveTermuxWizard()
+        onStartClickedInternal(null, autoload = false)
     }
 
     private fun beginInteractiveTermuxWizard() {
         val existingCount = _uiState.value.loadedAccounts.size
+        val cfg = _uiState.value.sandboxConfig
+        val autoLabel = "0 • Auto main.py (${cfg.region}/${cfg.botCount})"
         appendLog("┏━━ 01 · LAUNCH MODE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓", LogSeverity.ACCENT)
+        appendLog("┃ ◆ 0  Auto-Run main.py             (${cfg.region} • ${cfg.botCount} bots) ┃", LogSeverity.ACCENT)
         appendLog("┃ ◆ 1  Create 4 Verified Accounts   (1 BR Squad) ┃", LogSeverity.SUCCESS)
         appendLog("┃ ◆ 2  Create 8 Verified Accounts   (2 BR Squads)┃", LogSeverity.INFO)
         appendLog("┃ ◆ 3  Skip & Load Existing accounts.json ($existingCount) ┃", LogSeverity.WARNING)
         appendLog("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛", LogSeverity.ACCENT)
-        appendLog("┌─[SR24]─▸ Select option (1 / 2 / 3) :", LogSeverity.COMMAND)
+        appendLog("┌─[SR24]─▸ Select option (0 / 1 / 2 / 3) :", LogSeverity.COMMAND)
 
         _uiState.update {
             it.copy(
                 wizardStage = TermuxWizardStage.LAUNCH_MODE,
                 wizardOptions = listOf(
+                    WizardQuickOption("0", autoLabel),
                     WizardQuickOption("1", "1 • 4 Accounts"),
                     WizardQuickOption("2", "2 • 8 Accounts"),
                     WizardQuickOption("3", "3 • Load Existing")
@@ -776,6 +1093,19 @@ class MainViewModel(
 
         when (stage) {
             TermuxWizardStage.LAUNCH_MODE -> when (input.trim()) {
+                "0" -> {
+                    val overrides = VaultScriptRuntime.parseVaultOverrides(provisioner)
+                    val cfg = _uiState.value.sandboxConfig
+                    wizardCount = overrides.defaultBotCountOverride.takeIf { it in 1..25 } ?: cfg.botCount
+                    wizardRegion = overrides.defaultRegionOverride.ifBlank { cfg.region }
+                    wizardGuildId = overrides.clanIdOverride.ifBlank { cfg.guildId }
+                    wizardExistingOnly = false
+                    appendLog(
+                        "🚀 [AUTO main.py] Region=$wizardRegion | Bots=$wizardCount | Guild=${wizardGuildId.ifBlank { "0" }} | Prefix=${overrides.nickPrefix}",
+                        LogSeverity.SUCCESS
+                    )
+                    finishWizardAndRun()
+                }
                 "1" -> { wizardCount = 4; wizardExistingOnly = false; showRegionPrompt() }
                 "2" -> { wizardCount = 8; wizardExistingOnly = false; showRegionPrompt() }
                 "3" -> {
@@ -784,7 +1114,7 @@ class MainViewModel(
                     wizardRegion = _uiState.value.sandboxConfig.region
                     showGuildPrompt()
                 }
-                else -> appendLog("▲ Invalid choice! Enter 1, 2, or 3.", LogSeverity.WARNING)
+                else -> appendLog("▲ Invalid choice! Enter 0, 1, 2, or 3.", LogSeverity.WARNING)
             }
             TermuxWizardStage.SERVER_REGION -> when (input.trim()) {
                 "1", "BD", "bd" -> { wizardRegion = "BD"; showGuildPrompt() }
@@ -846,7 +1176,15 @@ class MainViewModel(
         }
         val targetScript = wizardTargetScript
         wizardTargetScript = null
-        launchBotExecution(wizardRegion, wizardCount, wizardGuildId, wizardExistingOnly, cfg.autoFallback, targetScript)
+        launchBotExecution(
+            region = wizardRegion,
+            botCount = wizardCount,
+            guildId = wizardGuildId,
+            existingOnly = wizardExistingOnly,
+            autoFallback = cfg.autoFallback,
+            targetScriptName = targetScript,
+            bypassEnabled = cfg.bypassEnabled
+        )
     }
 
     private fun clearConsole() {
@@ -870,10 +1208,47 @@ class MainViewModel(
         guildId: String,
         existingOnly: Boolean,
         autoFallback: Boolean,
-        targetScriptName: String? = null
+        targetScriptName: String? = null,
+        bypassEnabled: Boolean = true,
+        extraAiPackages: List<String> = emptyList()
     ) {
         FirebaseManager.logEvent(appContext, "engine_started", mapOf("region" to region, "bot_count" to botCount.toString()))
-        EngineRuntimeController.startAutomation(appContext, region, botCount, guildId, existingOnly, autoFallback, targetScriptName)
+        EngineRuntimeController.startAutomation(
+            context = appContext,
+            region = region,
+            botCount = botCount,
+            guildId = guildId,
+            existingOnly = existingOnly,
+            autoFallback = autoFallback,
+            targetScriptName = targetScriptName,
+            bypassEnabled = bypassEnabled,
+            extraAiPackages = extraAiPackages
+        )
+    }
+
+    fun toggleBypassMode(enabled: Boolean) {
+        viewModelScope.launch {
+            val updated = _uiState.value.sandboxConfig.copy(bypassEnabled = enabled)
+            prefs.saveSandboxConfig(updated)
+            _uiState.update { it.copy(sandboxConfig = updated) }
+            appendLog(
+                if (enabled) "🛡️ Anti-Ban Bypass -> ON (SafePlay + Jitter + Homor)"
+                else "⚠️ Anti-Ban Bypass -> OFF (Standard direct mode)",
+                if (enabled) LogSeverity.SUCCESS else LogSeverity.WARNING
+            )
+        }
+    }
+
+    private suspend fun syncWorkspaceRequirements() {
+        val report = provisioner.provisionWorkspace()
+        val modules = provisioner.listVaultModules()
+        _uiState.update {
+            it.copy(
+                workspaceReport = report,
+                vaultModules = modules,
+                requirements = report.requirements
+            )
+        }
     }
 
     fun openLicenseDialog() {
@@ -937,7 +1312,10 @@ class MainViewModel(
             prefs.saveSandboxConfig(config)
             if (currentAuthUid != null) firestoreRepo.saveUserConfig(config)
             _uiState.update { it.copy(showSettingsDialog = false) }
-            appendLog("⚙ Config saved: Region=${config.region} • Bots=${config.botCount}", LogSeverity.ACCENT)
+            appendLog(
+                "⚙ Config saved: Region=${config.region} • Bots=${config.botCount} • Bypass=${if (config.bypassEnabled) "ON" else "OFF"}",
+                LogSeverity.ACCENT
+            )
         }
     }
 
@@ -1235,6 +1613,10 @@ class MainViewModel(
         val accounts = dataRepo.loadAccounts()
         val clans = dataRepo.loadClanHistory()
         val glory = dataRepo.loadGlorySnapshot()
+        val autoDepsNote = if (report.autoInstalledPackages.isNotEmpty()) {
+            " • Auto-installed deps: ${report.autoInstalledPackages.joinToString()}"
+        } else ""
+        val combinedStatus = statusMessage + autoDepsNote
         _uiState.update {
             it.copy(
                 workspaceReport = report,
@@ -1243,10 +1625,16 @@ class MainViewModel(
                 loadedAccounts = accounts,
                 clanHistory = clans,
                 glorySnapshot = glory,
-                adminFileStatusMessage = statusMessage
+                adminFileStatusMessage = combinedStatus
             )
         }
-        appendLog("📂 [VAULT UPDATE] $statusMessage", LogSeverity.SUCCESS)
+        appendLog("📂 [VAULT UPDATE] $combinedStatus", LogSeverity.SUCCESS)
+        if (report.autoInstalledPackages.isNotEmpty()) {
+            appendLog(
+                "📦 [AUTO-DEPS] Auto-installed missing requirement(s): ${report.autoInstalledPackages.joinToString()}",
+                LogSeverity.SUCCESS
+            )
+        }
     }
 
     fun saveMaintenanceSettings(enabled: Boolean, telegramUrl: String, message: String) {

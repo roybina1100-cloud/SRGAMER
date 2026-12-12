@@ -314,6 +314,18 @@ object ProtoWireCodec {
         }
     }
 
+    private fun sanitizePrintableNickname(bytes: ByteArray?): String? {
+        if (bytes == null || bytes.isEmpty() || bytes.size > 48) return null
+        val text = bytes.toString(StandardCharsets.UTF_8).trim()
+        if (text.isBlank()) return null
+        val hasBadChar = text.any { ch ->
+            ch == '\uFFFD' || (ch.code < 0x20 && ch != '\t') || ch.code == 0x7F
+        }
+        if (hasBadChar) return null
+        val hasAlnum = text.any { it.isLetterOrDigit() }
+        return text.takeIf { hasAlnum }
+    }
+
     fun extractGetLoginData(responseBytes: ByteArray): GetLoginDataParsed? {
         if (responseBytes.size < 20) return null
         val offsets = listOf(0, 64, 48, 32, 80, 16, 128, 8, 96, 4)
@@ -321,7 +333,7 @@ object ProtoWireCodec {
             if (off >= responseBytes.size) continue
             val fields = decodeRawFields(responseBytes.copyOfRange(off, responseBytes.size))
             if (fields.size >= 3 && (fields.containsKey(6) || fields.containsKey(7) || fields.containsKey(14))) {
-                val nick = (fields[4] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.isNotBlank() }
+                val nick = sanitizePrintableNickname(fields[4] as? ByteArray)
                 val funcAddr = (fields[14] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.contains(":") }
                 val infoAddr = (fields[32] as? ByteArray)?.toString(StandardCharsets.UTF_8)?.takeIf { it.contains(":") }
                 val accId = (fields[1] as? Long) ?: (fields[5] as? Long)

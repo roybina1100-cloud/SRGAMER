@@ -174,7 +174,7 @@ object GarenaPacketCodec {
 
     /**
      * Returns pair of (majorLoginEncryptedPayload, getLoginDataEncryptedPayload)
-     * matching main.py lines 3799-3856 & 4027 exactly (BD HONOR LGN-LX2 / API-35 & IND samsung SM-A155F / API-34).
+     * matching main.py & br_engine.py (_build_real_login_fields) with per-account hardware profile diversity.
      */
     fun buildLoginAndDataPayloads(
         accessToken: String,
@@ -185,14 +185,23 @@ object GarenaPacketCodec {
         clientIp: String,
         deviceId: String,
         deviceModel: String? = null,
-        vercfgSign: String = ""
+        vercfgSign: String = "",
+        deviceProfile: DeviceProfile? = null,
+        serverTimeStrUtc: String? = null
     ): Pair<ByteArray, ByteArray> {
         val reg = region.uppercase().ifBlank { "BD" }
         val isIndia = reg == "IND" || reg == "IN"
         val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }
-        val nowStr = df.format(Date())
+        val nowStr = serverTimeStrUtc?.takeIf { it.isNotBlank() } ?: df.format(Date())
+
+        val sw = deviceProfile?.let { maxOf(it.screenWidth, it.screenHeight) }
+        val sh = deviceProfile?.let { minOf(it.screenWidth, it.screenHeight) }
+        val resolvedModel = deviceProfile?.fullModelName?.takeIf { it.isNotBlank() }
+            ?: deviceModel?.takeIf { it.isNotBlank() }
+        val resolvedProc = deviceProfile?.processorDetails?.takeIf { it.isNotBlank() }
+        val isArm64 = resolvedProc?.contains("ARM64", ignoreCase = true) ?: true
 
         val loginFields = if (isIndia) {
             linkedMapOf<Int, Any>(
@@ -200,24 +209,25 @@ object GarenaPacketCodec {
                 4 to "free fire",
                 5 to 1,
                 7 to gameVersion.ifBlank { "1.134.14" },
-                8 to "Android OS 14 / API-34 (UP1A.231005.007/E156BXXS6AYD4)",
+                8 to (deviceProfile?.systemSoftware?.takeIf { it.isNotBlank() }
+                    ?: "Android OS 14 / API-34 (UP1A.231005.007/E156BXXS6AYD4)"),
                 9 to "Handheld",
                 10 to "airtel",
                 11 to "CarrierDataNetwork",
-                12 to 2340,
-                13 to 1080,
-                14 to "295",
-                15 to "ARM64 FP ASIMD AES | 2200 | 8",
-                16 to 5586,
-                17 to "Mali-G57 MC2",
-                18 to "OpenGL ES 3.2 v1.r38p1",
+                12 to (sw ?: 2340),
+                13 to (sh ?: 1080),
+                14 to (deviceProfile?.screenDpi?.takeIf { it.isNotBlank() } ?: "295"),
+                15 to (resolvedProc ?: "ARM64 FP ASIMD AES | 2200 | 8"),
+                16 to (deviceProfile?.memoryMb?.takeIf { it > 0 } ?: 5586),
+                17 to (deviceProfile?.gpuRenderer?.takeIf { it.isNotBlank() } ?: "Mali-G57 MC2"),
+                18 to (deviceProfile?.gpuVersion?.takeIf { it.isNotBlank() } ?: "OpenGL ES 3.2 v1.r38p1"),
                 19 to deviceId,
                 20 to clientIp,
                 21 to "en",
                 22 to openId,
                 23 to "4",
                 24 to "Handheld",
-                25 to (deviceModel?.takeIf { it.isNotBlank() } ?: "samsung SM-A155F"),
+                25 to (resolvedModel ?: "samsung SM-A155F"),
                 26 to "IND",
                 29 to accessToken,
                 30 to 1,
@@ -232,13 +242,14 @@ object GarenaPacketCodec {
                 66 to 3987,
                 67 to 108009,
                 70 to 4,
-                73 to 3,
-                74 to "/data/app/~~OlJmIW-Yzl-44x2WnJP4Nw==/com.garena.game.ffi-_eDk_pQQMiFk1YUeqwJBvQ==/lib/arm64",
+                73 to if (isArm64) 3 else 2,
+                74 to "/data/app/~~OlJmIW-Yzl-44x2WnJP4Nw==/com.garena.game.ffi-_eDk_pQQMiFk1YUeqwJBvQ==/lib/" +
+                    if (isArm64) "arm64" else "arm",
                 76 to 3,
                 77 to "dd9d4c174e0472d34b7fd34bd5924bc9|/data/app/~~OlJmIW-Yzl-44x2WnJP4Nw==/com.garena.game.ffi-_eDk_pQQMiFk1YUeqwJBvQ==/base.apk",
                 78 to 3,
-                79 to 2,
-                81 to "64",
+                79 to if (isArm64) 2 else 1,
+                81 to if (isArm64) "64" else "32",
                 83 to "2019121269",
                 85 to 3,
                 86 to "OpenGLES2",
@@ -265,24 +276,26 @@ object GarenaPacketCodec {
                 4 to "free fire",
                 5 to 1,
                 7 to gameVersion.ifBlank { "1.132.21" },
-                8 to "Android OS 15 / API-35 (HONORLGN-L42/9.0.0.226C636E10R2P2)",
+                8 to (deviceProfile?.systemSoftware?.takeIf { it.isNotBlank() }
+                    ?: "Android OS 15 / API-35 (HONORLGN-L42/9.0.0.226C636E10R2P2)"),
                 9 to "Handheld",
                 10 to "airtel",
                 11 to "CarrierDataNetwork",
-                12 to 1610,
-                13 to 720,
-                14 to "272",
-                15 to "ARM64 FP ASIMD AES | 5606 | 8",
-                16 to 7659,
-                17 to "Adreno (TM) 610",
-                18 to "OpenGL ES 3.2 V@0615.98 (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)",
+                12 to (sw ?: 1610),
+                13 to (sh ?: 720),
+                14 to (deviceProfile?.screenDpi?.takeIf { it.isNotBlank() } ?: "272"),
+                15 to (resolvedProc ?: "ARM64 FP ASIMD AES | 5606 | 8"),
+                16 to (deviceProfile?.memoryMb?.takeIf { it > 0 } ?: 7659),
+                17 to (deviceProfile?.gpuRenderer?.takeIf { it.isNotBlank() } ?: "Adreno (TM) 610"),
+                18 to (deviceProfile?.gpuVersion?.takeIf { it.isNotBlank() }
+                    ?: "OpenGL ES 3.2 V@0615.98 (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)"),
                 19 to deviceId,
                 20 to clientIp,
                 21 to "en",
                 22 to openId,
                 23 to "8",
                 24 to "Handheld",
-                25 to (deviceModel?.takeIf { it.isNotBlank() } ?: "HONOR LGN-LX2"),
+                25 to (resolvedModel ?: "HONOR LGN-LX2"),
                 26 to "BD",
                 29 to accessToken,
                 30 to 1,
@@ -296,13 +309,14 @@ object GarenaPacketCodec {
                 65 to 105308,
                 66 to 77467,
                 67 to 105308,
-                73 to 2,
-                74 to "/data/app/~~vedwAbbHwtiShSYZg7WYSg==/com.dts.freefireth-wUl0d9zHDdl9ByuesHW2xQ==/lib/arm64",
+                73 to if (isArm64) 2 else 1,
+                74 to "/data/app/~~vedwAbbHwtiShSYZg7WYSg==/com.dts.freefireth-wUl0d9zHDdl9ByuesHW2xQ==/lib/" +
+                    if (isArm64) "arm64" else "arm",
                 76 to 1,
                 77 to "b8e0cd5e295eee42f5860d3c86e483dd|/data/app/~~vedwAbbHwtiShSYZg7WYSg==/com.dts.freefireth-wUl0d9zHDdl9ByuesHW2xQ==/base.apk",
                 78 to 3,
-                79 to 2,
-                81 to "64",
+                79 to if (isArm64) 2 else 1,
+                81 to if (isArm64) "64" else "32",
                 83 to "2019121229",
                 85 to 3,
                 86 to "OpenGLES2",

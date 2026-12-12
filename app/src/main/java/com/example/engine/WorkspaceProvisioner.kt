@@ -38,7 +38,20 @@ data class WorkspaceReport(
     val workspaceDir: String,
     val installedFiles: List<String>,
     val requirements: List<RequirementStatus>,
-    val missingFiles: List<String>
+    val missingFiles: List<String>,
+    val autoInstalledPackages: List<String> = emptyList()
+)
+
+data class PipInstallOutcome(
+    val installedPackages: List<RequirementStatus>,
+    val newlyAdded: List<String>
+)
+
+data class DecryptedVaultModule(
+    val fileName: String,
+    val encryptedSizeBytes: Int,
+    val decryptedContent: String,
+    val wasEncrypted: Boolean
 )
 
 class WorkspaceProvisioner(private val context: Context) {
@@ -80,14 +93,25 @@ class WorkspaceProvisioner(private val context: Context) {
         "httpx" to "OkHttp HTTP/2 Async",
         "aiohttp" to "Kotlin Coroutines + OkHttp",
         "pycryptodome" to "JCA AES-128-CBC + HMAC-SHA256",
+        "pycryptodomex" to "JCA AES-128-CBC + HMAC-SHA256",
         "cryptography" to "JCA AES-GCM + X.509 Engine",
         "protobuf" to "ProtoWireCodec Native",
         "protobuf-decoder" to "ProtoWireCodec Wire Inspector",
         "google-play-scraper" to "Version Resolver (ver.php)",
         "colorama" to "ANSI Console Renderer",
+        "rich" to "Console Styled Renderer",
         "pysocks" to "SOCKS4/SOCKS5 Proxy Tunnel",
         "websockets" to "OkHttp WebSocket Engine",
-        "pyjwt" to "JWT HS256/RS256 Verifier"
+        "websocket-client" to "OkHttp WebSocket Engine",
+        "pyjwt" to "JWT HS256/RS256 Verifier",
+        "certifi" to "Android TrustManager CA Bundle",
+        "charset-normalizer" to "UTF-8/Charset Codec",
+        "idna" to "JVM IDN Hostname Resolver",
+        "packaging" to "Version Specifier Resolver",
+        "python-telegram-bot" to "TelegramBotEngine Adapter",
+        "pytelegrambotapi" to "TelegramBotEngine Adapter",
+        "psutil" to "Android ProcessTelemetry",
+        "dnspython" to "OkHttp DNS Resolver"
     )
 
     private val importPackageAliases: Map<String, String> = mapOf(
@@ -102,9 +126,19 @@ class WorkspaceProvisioner(private val context: Context) {
         "protobuf_decoder" to "protobuf-decoder",
         "google_play_scraper" to "google-play-scraper",
         "colorama" to "colorama",
+        "rich" to "rich",
         "socks" to "pysocks",
         "websockets" to "websockets",
-        "jwt" to "pyjwt"
+        "websocket" to "websocket-client",
+        "jwt" to "pyjwt",
+        "certifi" to "certifi",
+        "charset_normalizer" to "charset-normalizer",
+        "idna" to "idna",
+        "packaging" to "packaging",
+        "telegram" to "python-telegram-bot",
+        "telebot" to "pyTelegramBotAPI",
+        "psutil" to "psutil",
+        "dns" to "dnspython"
     )
 
     private fun ensureVaultDirectories() {
@@ -213,21 +247,25 @@ class WorkspaceProvisioner(private val context: Context) {
             }
         }
         saveManifestNames(installed.toSet())
-        val reqStatuses = ensureAndBuildRequirementStatuses(installed)
+        val (reqStatuses, newlyAdded) = ensureAndBuildRequirementStatuses(installed)
 
         WorkspaceReport(
             workspaceDir = workspaceDir.absolutePath,
             installedFiles = installed,
             requirements = reqStatuses,
-            missingFiles = missing
+            missingFiles = missing,
+            autoInstalledPackages = newlyAdded
         )
     }
 
     /**
      * Scans all encrypted .py scripts and requirements.txt, automatically installs missing
-     * mapped dependencies into requirements.txt inside the encrypted vault, and resolves statuses.
+     * mapped or third-party dependencies into requirements.txt inside the encrypted vault, and resolves statuses.
      */
-    private fun ensureAndBuildRequirementStatuses(installedFiles: List<String>): List<RequirementStatus> {
+    private fun ensureAndBuildRequirementStatuses(
+        installedFiles: List<String>,
+        extraRequestedPackages: List<String> = emptyList()
+    ): Pair<List<RequirementStatus>, List<String>> {
         val existingReqLines = readWorkspaceFile("requirements.txt")
             ?.lines()
             ?.map { it.trim() }
@@ -235,21 +273,33 @@ class WorkspaceProvisioner(private val context: Context) {
             ?.toMutableSet()
             ?: linkedSetOf()
 
+        val localPyStems = installedFiles
+            .filter { it.endsWith(".py", ignoreCase = true) }
+            .map { it.substringBeforeLast('.').lowercase() }
+            .toSet()
+
         val detectedFromScripts = linkedSetOf<String>()
         for (name in installedFiles) {
             if (!name.endsWith(".py", ignoreCase = true)) continue
-            val source = readWorkspaceFile(name) ?: continue
-            for ((importKey, pkgName) in importPackageAliases) {
-                if (source.contains("import $importKey") || source.contains("from $importKey")) {
-                    detectedFromScripts += pkgName
-                }
-            }
+            val rawSource = readWorkspaceFile(name) ?: continue
+            val (source, _) = VaultScriptRuntime.unwrapPythonObfuscationIfAny(rawSource)
+            detectedFromScripts += detectImportsFromPythonSource(
+                source = source,
+                localPyStems = localPyStems,
+                importAliases = importPackageAliases
+            )
         }
+        detectedFromScripts.addAll(
+            extraRequestedPackages.map { it.trim() }.filter { it.isNotEmpty() }
+        )
 
-        val missingPackages = detectedFromScripts.filterNot { it in existingReqLines }
+        val existingBaseNames = existingReqLines.map { basePkgName(it) }.toSet()
+        val missingPackages = detectedFromScripts.filter { basePkgName(it) !in existingBaseNames }
         if (missingPackages.isNotEmpty() || readWorkspaceFile("requirements.txt") == null) {
-            val merged = (existingReqLines + detectedFromScripts).ifEmpty {
-                nativeRequirementMap.keys.take(9)
+            val merged = if (existingReqLines.isEmpty() && missingPackages.isEmpty()) {
+                nativeRequirementMap.keys.take(10)
+            } else {
+                existingReqLines + missingPackages
             }
             writeWorkspaceFile(
                 fileName = "requirements.txt",
@@ -263,17 +313,53 @@ class WorkspaceProvisioner(private val context: Context) {
         val finalLines = if (existingReqLines.isNotEmpty()) {
             existingReqLines.toList()
         } else {
-            nativeRequirementMap.keys.take(9)
+            nativeRequirementMap.keys.take(10)
         }
 
-        return finalLines.map { pkg ->
+        val statuses = finalLines.map { pkg ->
+            val cleanBase = basePkgName(pkg)
             RequirementStatus(
                 packageName = pkg,
-                nativeRuntimeModule = nativeRequirementMap[pkg.substringBefore("==").substringBefore(">=").lowercase()]
+                nativeRuntimeModule = nativeRequirementMap[cleanBase]
                     ?: "Built-in Kotlin Runtime Adapter",
                 installed = true
             )
         }
+        return statuses to missingPackages
+    }
+
+    suspend fun installPipCommand(rawArgs: String): PipInstallOutcome = withContext(Dispatchers.IO) {
+        val tokens = rawArgs.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val reqFileArgs = mutableListOf<String>()
+        val requestedPkgs = mutableListOf<String>()
+        var idx = 0
+        while (idx < tokens.size) {
+            val tok = tokens[idx]
+            when {
+                tok == "install" || tok == "--upgrade" || tok == "-U" || tok == "-q" || tok == "--quiet" -> Unit
+                tok == "-r" || tok == "--requirement" -> {
+                    val fileArg = tokens.getOrNull(idx + 1)
+                    if (!fileArg.isNullOrBlank()) {
+                        reqFileArgs += File(fileArg).name
+                        idx++
+                    }
+                }
+                tok.startsWith("-") -> Unit
+                else -> requestedPkgs += tok
+            }
+            idx++
+        }
+
+        for (reqFile in reqFileArgs) {
+            readWorkspaceFile(reqFile)?.lineSequence()?.forEach { line ->
+                val clean = line.substringBefore("#").trim()
+                if (clean.isNotEmpty()) requestedPkgs += clean
+            }
+        }
+
+        val installed = listAllKnownNamesSync()
+        val (statuses, newlyAdded) = ensureAndBuildRequirementStatuses(installed, requestedPkgs)
+        PipInstallOutcome(installedPackages = statuses, newlyAdded = newlyAdded)
     }
 
     suspend fun addCustomRequirement(packageSpec: String): Boolean = withContext(Dispatchers.IO) {
@@ -336,15 +422,24 @@ class WorkspaceProvisioner(private val context: Context) {
         }
     }
 
-    fun readWorkspaceFile(fileName: String): String? {
+    fun decryptVaultModuleInMemory(fileName: String): DecryptedVaultModule? {
         val safeName = File(fileName).name
         val slot = VaultCipher.vaultSlotName(safeName)
         val encrypted = readEncryptedSlot(slot) ?: return null
         return runCatching {
-            val decrypted = VaultCipher.decryptBytes(encrypted)
-            String(decrypted, StandardCharsets.UTF_8)
+            val (plainBytes, wasEncrypted) = VaultCipher.decryptAnyToPlaintextBytes(encrypted)
+            val text = String(plainBytes, StandardCharsets.UTF_8)
+            DecryptedVaultModule(
+                fileName = safeName,
+                encryptedSizeBytes = encrypted.size,
+                decryptedContent = text,
+                wasEncrypted = wasEncrypted
+            )
         }.getOrNull()
     }
+
+    fun readWorkspaceFile(fileName: String): String? =
+        decryptVaultModuleInMemory(fileName)?.decryptedContent
 
     fun writeWorkspaceFile(fileName: String, content: String, markModified: Boolean = false): Boolean {
         val safeName = sanitizeSafeFileName(fileName) ?: return false
@@ -403,16 +498,25 @@ class WorkspaceProvisioner(private val context: Context) {
             val safeName = sanitizeSafeFileName(displayName)
                 ?: error("Unsupported or unsafe file type: $displayName")
             if (!isAllowedModuleExtension(safeName)) {
-                error("Only .py, .json, .txt, or config files are allowed.")
+                error("Only .py, .json, .txt, config, or encrypted (.enc/.dat/.srvt) files are allowed.")
             }
             if (bytes.size > MAX_MODULE_BYTES) {
                 error("File exceeds 5 MB vault limit.")
             }
-            val content = String(bytes, StandardCharsets.UTF_8)
-            check(writeWorkspaceFile(safeName, content, markModified = true)) {
+            val (plainBytes, wasEncrypted) = VaultCipher.decryptAnyToPlaintextBytes(bytes)
+            if (safeName.substringAfterLast('.', "").lowercase() in ENCRYPTED_WRAPPER_EXTENSIONS && !wasEncrypted) {
+                // Only accept .enc/.dat/.srvt if it is a valid SRVT/enc1 vault file or readable text
+                val hasBinaryGarbage = plainBytes.any { b -> b.toInt() == 0 }
+                if (hasBinaryGarbage) {
+                    error("Encrypted file format unrecognized or key mismatch.")
+                }
+            }
+            val content = String(plainBytes, StandardCharsets.UTF_8)
+            val resolvedName = resolveImportedModuleName(safeName, content)
+            check(writeWorkspaceFile(resolvedName, content, markModified = true)) {
                 "Failed to write encrypted vault module."
             }
-            ZipImportResult(extractedFiles = listOf(safeName), skippedFiles = emptyList())
+            ZipImportResult(extractedFiles = listOf(resolvedName), skippedFiles = emptyList())
         }
     }
 
@@ -430,25 +534,29 @@ class WorkspaceProvisioner(private val context: Context) {
     private fun importZipBytes(zipBytes: ByteArray): ZipImportResult {
         val entries = extractSafeZipEntries(ByteArrayInputStream(zipBytes))
         if (entries.extracted.isEmpty()) {
-            error("ZIP archive contained no supported .py/.json/.txt files.")
+            error("ZIP archive contained no supported .py/.json/.txt/.enc files.")
         }
         val names = loadManifestNames().toMutableSet()
         val mods = loadModifiedFlags().toMutableSet()
         val deleted = loadDeletedFlags().toMutableSet()
+        val importedNames = mutableListOf<String>()
 
-        for ((name, rawBytes) in entries.extracted) {
-            val content = String(rawBytes, StandardCharsets.UTF_8)
-            val slot = VaultCipher.vaultSlotName(name)
+        for ((rawName, rawBytes) in entries.extracted) {
+            val (plainBytes, _) = VaultCipher.decryptAnyToPlaintextBytes(rawBytes)
+            val content = String(plainBytes, StandardCharsets.UTF_8)
+            val resolvedName = resolveImportedModuleName(rawName, content)
+            val slot = VaultCipher.vaultSlotName(resolvedName)
             writeEncryptedSlot(slot, VaultCipher.encryptBytes(content.toByteArray(StandardCharsets.UTF_8)))
-            names += name
-            mods += name
-            deleted.remove(name)
+            names += resolvedName
+            mods += resolvedName
+            deleted.remove(resolvedName)
+            importedNames += resolvedName
         }
         saveManifestNames(names)
         saveModifiedFlags(mods)
         saveDeletedFlags(deleted)
         return ZipImportResult(
-            extractedFiles = entries.extracted.keys.toList(),
+            extractedFiles = importedNames,
             skippedFiles = entries.skipped
         )
     }
@@ -611,12 +719,30 @@ class WorkspaceProvisioner(private val context: Context) {
         private val DUPLICATE_SUFFIX_REGEX = Regex("""\s*\(\d+\)(?=\.[^.]+$)""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
 
+        private val ENCRYPTED_WRAPPER_EXTENSIONS = setOf("enc", "dat", "srvt", "vault")
         private val ALLOWED_EXTENSIONS = setOf(
-            "py", "json", "txt", "cfg", "ini", "yaml", "yml", "toml", "md"
+            "py", "json", "txt", "cfg", "ini", "yaml", "yml", "toml", "md",
+            "enc", "dat", "srvt", "vault"
         )
         private val BLOCKED_EXTENSIONS = setOf(
             "dex", "jar", "so", "apk", "exe", "dll", "class", "sh", "bin"
         )
+
+        fun resolveImportedModuleName(safeName: String, decryptedContent: String): String {
+            val ext = safeName.substringAfterLast('.', "").lowercase()
+            if (ext !in ENCRYPTED_WRAPPER_EXTENSIONS) return safeName
+            val stem = safeName.substringBeforeLast('.')
+            val innerExt = stem.substringAfterLast('.', "").lowercase()
+            if (innerExt in setOf("py", "json", "txt", "cfg", "ini", "yaml", "yml", "toml", "md")) {
+                return stem
+            }
+            val trimmed = decryptedContent.trimStart()
+            return when {
+                trimmed.startsWith("{") || trimmed.startsWith("[") -> "$stem.json"
+                trimmed.contains("=") && !trimmed.contains("import ") && !trimmed.contains("def ") -> "$stem.txt"
+                else -> "$stem.py"
+            }
+        }
 
         data class ExtractedZipPayload(
             val extracted: Map<String, ByteArray>,
@@ -652,6 +778,100 @@ class WorkspaceProvisioner(private val context: Context) {
             val ext = fileName.substringAfterLast('.', "").lowercase()
             if (ext in BLOCKED_EXTENSIONS) return false
             return ext in ALLOWED_EXTENSIONS
+        }
+
+        private val PYTHON_STDLIB_MODULES = setOf(
+            "os", "sys", "json", "time", "math", "random", "asyncio", "threading",
+            "concurrent", "urllib", "http", "ssl", "socket", "struct", "hashlib",
+            "hmac", "base64", "binascii", "re", "datetime", "pathlib", "typing",
+            "secrets", "shutil", "subprocess", "traceback", "logging", "io",
+            "itertools", "functools", "collections", "dataclasses", "enum", "uuid",
+            "copy", "zlib", "gzip", "zipfile", "tempfile", "platform", "inspect",
+            "importlib", "signal", "queue", "string", "textwrap", "argparse",
+            "getpass", "ctypes", "abc", "contextlib", "warnings", "weakref", "gc",
+            "csv", "xml", "html", "email", "mimetypes", "codecs", "locale", "glob",
+            "fnmatch", "stat", "errno", "select", "selectors", "mmap", "array",
+            "bisect", "heapq", "decimal", "fractions", "numbers", "operator",
+            "pprint", "reprlib", "types", "unittest", "__future__", "builtins",
+            "pip", "venv", "ensurepip", "distutils", "pkg_resources"
+        )
+
+        private val IMPORT_LINE_REGEX = Regex("""^\s*import\s+([A-Za-z_][A-Za-z0-9_.,\s]*)""")
+        private val FROM_IMPORT_REGEX = Regex("""^\s*from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b""")
+
+        internal fun basePkgName(spec: String): String =
+            spec.trim()
+                .substringBefore("==")
+                .substringBefore(">=")
+                .substringBefore("<=")
+                .substringBefore("~=")
+                .substringBefore("!=" )
+                .substringBefore("[")
+                .trim()
+                .lowercase()
+
+        internal fun detectImportsFromPythonSource(
+            source: String,
+            localPyStems: Set<String> = emptySet(),
+            importAliases: Map<String, String> = mapOf(
+                "requests" to "requests",
+                "urllib3" to "urllib3",
+                "httpx" to "httpx",
+                "aiohttp" to "aiohttp",
+                "Crypto" to "pycryptodome",
+                "Cryptodome" to "pycryptodome",
+                "cryptography" to "cryptography",
+                "google.protobuf" to "protobuf",
+                "protobuf_decoder" to "protobuf-decoder",
+                "google_play_scraper" to "google-play-scraper",
+                "colorama" to "colorama",
+                "rich" to "rich",
+                "socks" to "pysocks",
+                "websockets" to "websockets",
+                "jwt" to "pyjwt",
+                "certifi" to "certifi",
+                "telebot" to "pyTelegramBotAPI",
+                "telegram" to "python-telegram-bot"
+            )
+        ): Set<String> {
+            val found = linkedSetOf<String>()
+            source.lineSequence().forEach { rawLine ->
+                val clean = rawLine.substringBefore("#").trim()
+                if (clean.isEmpty()) return@forEach
+
+                IMPORT_LINE_REGEX.find(clean)?.let { m ->
+                    m.groupValues[1].split(",").forEach { seg ->
+                        val fullMod = seg.trim().substringBefore(" as ").trim()
+                        val topMod = fullMod.substringBefore('.')
+                        val alias = importAliases[fullMod] ?: importAliases[topMod]
+                        if (alias != null) {
+                            found += alias
+                        } else if (topMod.isNotBlank() &&
+                            topMod.lowercase() !in PYTHON_STDLIB_MODULES &&
+                            topMod.lowercase() !in localPyStems &&
+                            !topMod.startsWith("_")
+                        ) {
+                            found += topMod.lowercase()
+                        }
+                    }
+                }
+
+                FROM_IMPORT_REGEX.find(clean)?.let { m ->
+                    val fullMod = m.groupValues[1].trim()
+                    val topMod = fullMod.substringBefore('.')
+                    val alias = importAliases[fullMod] ?: importAliases[topMod]
+                    if (alias != null) {
+                        found += alias
+                    } else if (topMod.isNotBlank() &&
+                        topMod.lowercase() !in PYTHON_STDLIB_MODULES &&
+                        topMod.lowercase() !in localPyStems &&
+                        !topMod.startsWith("_")
+                    ) {
+                        found += topMod.lowercase()
+                    }
+                }
+            }
+            return found
         }
 
         fun extractSafeZipEntries(rawStream: InputStream): ExtractedZipPayload {

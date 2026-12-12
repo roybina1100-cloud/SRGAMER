@@ -150,7 +150,9 @@ object EngineRuntimeController {
         guildId: String,
         existingOnly: Boolean,
         autoFallback: Boolean,
-        targetScriptName: String? = null
+        targetScriptName: String? = null,
+        bypassEnabled: Boolean = true,
+        extraAiPackages: List<String> = emptyList()
     ) {
         val appContext = context.applicationContext
         botJob?.cancel()
@@ -167,43 +169,60 @@ object EngineRuntimeController {
                 statusText = "Running $botCount bots ($region) • Background Active"
             )
 
-            val provisioner = WorkspaceProvisioner(appContext)
-            val dataRepo = WorkspaceDataRepository(provisioner)
-            val proxyManager = ProxyManager()
-            val garenaEngine = GarenaAccountEngine(appContext, provisioner, dataRepo, proxyManager)
-
-            val report = provisioner.provisionWorkspace()
-            val modules = provisioner.listVaultModules()
-            val modifiedCount = modules.count { it.isModified }
-
-            appendLog(
-                "📦 [VAULT] Loaded ${report.installedFiles.size} AES-256 encrypted modules & ${report.requirements.size} deps",
-                LogSeverity.SUCCESS
-            )
-            if (modifiedCount > 0) {
-                appendLog(
-                    "📂 Applying $modifiedCount Admin-uploaded/edited module(s) from encrypted storage",
-                    LogSeverity.ACCENT
-                )
-            }
-
-            val startupConfig = SandboxConfig(
-                region = region,
-                botCount = botCount,
-                guildId = guildId,
-                autoFallback = autoFallback
-            )
-
-            val effectiveOverrides = VaultScriptRuntime.executeAutomationStartupChain(
-                provisioner = provisioner,
-                httpClient = proxyManager.buildDirectHttpClient(),
-                garenaEngine = garenaEngine,
-                config = startupConfig,
-                entryScriptName = targetScriptName ?: "main.py",
-                onLog = ::appendLog
-            )
-
             try {
+                appendLog("🔓 [DECRYPT START] Unlocking encrypted runtime workspace...", LogSeverity.ACCENT)
+                val provisioner = WorkspaceProvisioner(appContext)
+                val dataRepo = WorkspaceDataRepository(provisioner)
+                val proxyManager = ProxyManager()
+                val garenaEngine = GarenaAccountEngine(appContext, provisioner, dataRepo, proxyManager)
+
+                var report = VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                    provisioner = provisioner,
+                    extraPackages = extraAiPackages,
+                    onLog = ::appendLog
+                )
+                var modules = provisioner.listVaultModules()
+                if (modules.none { it.fileName.endsWith(".py", ignoreCase = true) }) {
+                    appendLog("🔧 [SELF-HEAL] Re-provisioning missing encrypted modules before decryption...", LogSeverity.WARNING)
+                    provisioner.restoreDefaultBundledFiles()
+                    report = VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                        provisioner = provisioner,
+                        extraPackages = extraAiPackages,
+                        onLog = ::appendLog
+                    )
+                    modules = provisioner.listVaultModules()
+                }
+                val modifiedCount = modules.count { it.isModified }
+
+                appendLog(
+                    "🔓 [STEP 2 • DECRYPT] Decrypting ${report.installedFiles.size} encrypted vault module(s) in memory (${report.requirements.size} deps active)...",
+                    LogSeverity.SUCCESS
+                )
+                if (modifiedCount > 0) {
+                    appendLog(
+                        "📂 Applying $modifiedCount Admin-uploaded/edited module(s) from encrypted storage",
+                        LogSeverity.ACCENT
+                    )
+                }
+
+                val startupConfig = SandboxConfig(
+                    region = region,
+                    botCount = botCount,
+                    guildId = guildId,
+                    autoFallback = autoFallback,
+                    bypassEnabled = bypassEnabled
+                )
+
+                val effectiveOverrides = VaultScriptRuntime.executeAutomationStartupChain(
+                    provisioner = provisioner,
+                    httpClient = proxyManager.buildDirectHttpClient(),
+                    garenaEngine = garenaEngine,
+                    config = startupConfig,
+                    entryScriptName = targetScriptName ?: "main.py",
+                    onLog = ::appendLog
+                )
+                appendLog("▶ [STEP 3 • EXECUTE] Decrypted runtime overrides armed — starting live automation...", LogSeverity.ACCENT)
+
                 garenaEngine.runAutomationSession(
                     region = region,
                     requestedCount = botCount,
@@ -291,26 +310,39 @@ object EngineRuntimeController {
     ) {
         val appContext = context.applicationContext
         scope.launch {
-            val provisioner = WorkspaceProvisioner(appContext)
-            val dataRepo = WorkspaceDataRepository(provisioner)
-            val proxyManager = ProxyManager()
-            val garenaEngine = GarenaAccountEngine(appContext, provisioner, dataRepo, proxyManager)
-            val isGeneratorOnly = fileName.trim().equals("guest_generator.py", ignoreCase = true)
+            try {
+                appendLog("🔓 [DECRYPT START] Initializing '$fileName' & requirements check...", LogSeverity.ACCENT)
+                val provisioner = WorkspaceProvisioner(appContext)
+                val dataRepo = WorkspaceDataRepository(provisioner)
+                val proxyManager = ProxyManager()
+                val garenaEngine = GarenaAccountEngine(appContext, provisioner, dataRepo, proxyManager)
+                val isGeneratorOnly = fileName.trim().equals("guest_generator.py", ignoreCase = true)
 
-            val ran = VaultScriptRuntime.executeVaultModule(
-                provisioner = provisioner,
-                fileName = fileName,
-                httpClient = proxyManager.buildDirectHttpClient(),
-                garenaEngine = garenaEngine,
-                config = config,
-                onLog = ::appendLog,
-                executeGuestBatchInChain = isGeneratorOnly,
-                executeHomorNetworkSync = !isGeneratorOnly
-            )
-            if (!ran) {
-                appendLog("⚠️ Module $fileName not found in encrypted vault.", LogSeverity.WARNING)
-            } else {
-                _dataUpdatedEvents.tryEmit(Unit)
+                VaultScriptRuntime.ensureRequirementsInstalledFirst(
+                    provisioner = provisioner,
+                    extraPackages = emptyList(),
+                    onLog = ::appendLog
+                )
+
+                val ran = VaultScriptRuntime.executeVaultModule(
+                    provisioner = provisioner,
+                    fileName = fileName,
+                    httpClient = proxyManager.buildDirectHttpClient(),
+                    garenaEngine = garenaEngine,
+                    config = config,
+                    onLog = ::appendLog,
+                    executeGuestBatchInChain = isGeneratorOnly,
+                    executeHomorNetworkSync = !isGeneratorOnly
+                )
+                if (!ran) {
+                    appendLog("⚠️ Module $fileName not found in encrypted vault.", LogSeverity.WARNING)
+                } else {
+                    _dataUpdatedEvents.tryEmit(Unit)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                appendLog("✖ Module execution error ($fileName): ${e.localizedMessage ?: "Failed"}", LogSeverity.ERROR)
             }
         }
     }

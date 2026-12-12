@@ -11,7 +11,14 @@ import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.TypeAdapter
+import com.google.gson.TypeAdapterFactory
 import com.google.gson.reflect.TypeToken
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
+import com.google.gson.stream.JsonWriter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -33,8 +40,8 @@ class RealtimeVaultSyncRepository(
         rtdb = FirebaseManager.realtimeDatabase(context)
     )
 
-    private val stringListType = object : TypeToken<List<String>>() {}.type
-    private val mapType = object : TypeToken<Map<String, Any>>() {}.type
+    private val stringListType = TypeToken.getParameterized(List::class.java, String::class.java).type
+    private val mapType = TypeToken.getParameterized(Map::class.java, String::class.java, Any::class.java).type
 
     fun isConnected(): Boolean = rtdb != null
 
@@ -500,8 +507,56 @@ class RealtimeVaultSyncRepository(
         private const val NODE_TAMPER_ALERTS = "sr_vault/tamper_alerts"
         private const val NODE_BOT_LEASE = "sr_vault/bot_lease"
 
+        /**
+         * Hardened Gson instance following Google Gson Troubleshooting.md:
+         * - Avoids serializeNulls() so null properties are not written into Firebase RTDB/DataStore.
+         * - Registers [KotlinNullSafeTypeAdapterFactory] so explicit JSON null fields fall back to
+         *   Kotlin default property values instead of injecting null into non-nullable Kotlin vals.
+         */
         fun createConfiguredGson(): Gson = GsonBuilder()
-            .serializeNulls()
+            .registerTypeAdapterFactory(KotlinNullSafeTypeAdapterFactory())
             .create()
+    }
+}
+
+/**
+ * Strips explicit JsonNull entries inside JSON objects for DTO classes in [com.example.data.remote]
+ * so Kotlin non-nullable `val` properties preserve their constructor default values.
+ */
+private class KotlinNullSafeTypeAdapterFactory : TypeAdapterFactory {
+    override fun <T : Any> create(gson: Gson, type: TypeToken<T>): TypeAdapter<T>? {
+        val raw = type.rawType
+        if (!raw.name.startsWith("com.example.data.remote.")) return null
+        val delegate = gson.getDelegateAdapter(this, type)
+        val elementAdapter = gson.getAdapter(JsonElement::class.java)
+
+        return object : TypeAdapter<T>() {
+            override fun write(out: JsonWriter, value: T?) {
+                delegate.write(out, value)
+            }
+
+            override fun read(reader: JsonReader): T? {
+                if (reader.peek() == JsonToken.NULL) {
+                    reader.nextNull()
+                    return null
+                }
+                val tree = elementAdapter.read(reader)
+                val sanitized = stripNullObjectEntries(tree)
+                return delegate.fromJsonTree(sanitized)
+            }
+        }
+    }
+
+    private fun stripNullObjectEntries(elem: JsonElement): JsonElement {
+        if (elem.isJsonObject) {
+            val copy = JsonObject()
+            elem.asJsonObject.entrySet().forEach { (k, v) ->
+                if (!v.isJsonNull) {
+                    copy.add(k, stripNullObjectEntries(v))
+                }
+            }
+            return copy
+        }
+        return elem
     }
 }

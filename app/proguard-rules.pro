@@ -18,12 +18,15 @@
 -keep class * implements com.google.gson.JsonSerializer
 -keep class * implements com.google.gson.JsonDeserializer
 
-# Prevent R8/ProGuard from stripping or breaking fields marked @SerializedName
-# and ensure no-arg constructors remain intact (avoids Unsafe null-field pitfalls)
+# Prevent R8/ProGuard from stripping or breaking fields marked @SerializedName,
+# preserve Gson's com.google.gson.internal reflection classes, and keep no-arg constructors
+# intact to avoid sun.misc.Unsafe allocation injecting null into Kotlin non-null vals.
 -keep @interface com.google.gson.annotations.SerializedName
 -keepclassmembers,allowobfuscation class * {
     @com.google.gson.annotations.SerializedName <fields>;
+    <init>();
 }
+-keep class com.google.gson.internal.** { *; }
 -keepclassmembers class com.example.data.remote.** {
     <init>(...);
     <fields>;

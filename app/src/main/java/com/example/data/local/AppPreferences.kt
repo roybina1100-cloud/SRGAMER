@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.remote.AdminControlPolicy
+import com.example.data.remote.RealtimeVaultSyncRepository
 import com.example.security.VaultCipher
 import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
@@ -22,6 +23,7 @@ data class SandboxConfig(
     val botCount: Int = 8,
     val guildId: String = "3057112074",
     val autoFallback: Boolean = true,
+    val bypassEnabled: Boolean = true,
     val proxyMode: String = "DIRECT",
     val customProxy: String = "",
     val maintenanceEnabled: Boolean = false,
@@ -50,7 +52,7 @@ data class SandboxConfig(
 
 class AppPreferences(private val context: Context) {
 
-    private val gson = Gson()
+    private val gson = RealtimeVaultSyncRepository.createConfiguredGson()
 
     private object Keys {
         val ACTIVE_LICENSE_KEY = stringPreferencesKey("active_license_key")
@@ -59,6 +61,7 @@ class AppPreferences(private val context: Context) {
         val BOT_COUNT = intPreferencesKey("sandbox_bot_count")
         val GUILD_ID = stringPreferencesKey("sandbox_guild_id")
         val AUTO_FALLBACK = booleanPreferencesKey("sandbox_auto_fallback")
+        val BYPASS_ENABLED = booleanPreferencesKey("sandbox_bypass_enabled")
         val PROXY_MODE = stringPreferencesKey("sandbox_proxy_mode")
         val CUSTOM_PROXY = stringPreferencesKey("sandbox_custom_proxy")
         val MAINTENANCE_ENABLED = booleanPreferencesKey("sandbox_maintenance_enabled")
@@ -77,6 +80,7 @@ class AppPreferences(private val context: Context) {
             botCount = (prefs[Keys.BOT_COUNT] ?: 8).coerceIn(1, 25),
             guildId = prefs[Keys.GUILD_ID] ?: "3057112074",
             autoFallback = prefs[Keys.AUTO_FALLBACK] ?: true,
+            bypassEnabled = prefs[Keys.BYPASS_ENABLED] ?: true,
             proxyMode = prefs[Keys.PROXY_MODE] ?: "DIRECT",
             customProxy = prefs[Keys.CUSTOM_PROXY] ?: "",
             maintenanceEnabled = prefs[Keys.MAINTENANCE_ENABLED] ?: false,
@@ -127,6 +131,7 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.BOT_COUNT] = config.botCount.coerceIn(1, 25)
             prefs[Keys.GUILD_ID] = config.guildId.trim().ifBlank { "3057112074" }
             prefs[Keys.AUTO_FALLBACK] = config.autoFallback
+            prefs[Keys.BYPASS_ENABLED] = config.bypassEnabled
             prefs[Keys.PROXY_MODE] = config.proxyMode.uppercase().ifBlank { "DIRECT" }
             prefs[Keys.CUSTOM_PROXY] = config.customProxy.trim()
             prefs[Keys.MAINTENANCE_ENABLED] = config.maintenanceEnabled

@@ -30,8 +30,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -72,6 +78,8 @@ class GarenaAccountEngine(
     private val proxyManager: ProxyManager
 ) {
     private val random = SecureRandom()
+    private val utcOffsetMs = AtomicLong(0L)
+    @Volatile private var utcSynced = false
 
     private data class VersionConfig(
         val releaseVersion: String,
@@ -87,6 +95,26 @@ class GarenaAccountEngine(
         val httpCode: Int = 0
     )
 
+    private data class RegisteredGuestOutcome(
+        val account: BotAccount,
+        val bioOk: Boolean,
+        val bannerOk: Boolean,
+        val homorOk: Boolean
+    )
+
+    private enum class DirectClanJoinResult {
+        JOINED,
+        ALREADY_IN,
+        BANNED,
+        FAILED
+    }
+
+    private enum class ExternalClanApiResult {
+        JOINED,
+        DEAD_ENDPOINT,
+        FAILED
+    }
+
     fun isNetworkAvailable(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
@@ -96,7 +124,9 @@ class GarenaAccountEngine(
     }
 
     /**
-     * Generates live Free Fire guest accounts directly (used by guest_generator.py standalone runs).
+     * Generates live Free Fire guest accounts in strict two-step order:
+     * 1) Register + fill Bio/Banner/Homor and save all accounts to encrypted vault
+     * 2) Auto-join guild via ariyan-join API -> /RequestJoinClan fallback with clan_state dedup
      */
     suspend fun generateStandaloneBatch(
         region: String,
@@ -122,35 +152,42 @@ class GarenaAccountEngine(
         onLog("🌐 Syncing Garena version metadata ($reg) via Direct TLS...", LogSeverity.INFO)
         val ver = fetchVersionConfig(httpClient, reg, overrides)
         onLog(
-            "✔ Version Locked: ${ver.releaseVersion} | Client: ${ver.remoteVersion} | Base: ${ver.majorBase}",
+            "✔ Version Locked: ${ver.releaseVersion} | Client: ${ver.remoteVersion} | SafePlay: ${if (overrides.safePlayMode) "ON" else "OFF"}",
             LogSeverity.SUCCESS
         )
+        onLog("═══ PHASE 1: GENERATE & FILL GUEST ACCOUNTS (BIO / BANNER / HOMOR) ═══", LogSeverity.ACCENT)
 
         val created = mutableListOf<BotAccount>()
         var rlRounds = 0
         var fails = 0
         var slot = 1
         while (slot <= count && currentCoroutineContext().isActive) {
-            onLog("⌛ [Account $slot/$count] Registering + activating live $reg guest...", LogSeverity.INFO)
-            val (acc, err) = attemptLiveGuestRegister(httpClient, reg, effectiveGuild, ver, overrides)
-            if (acc != null) {
+            onLog("⌛ [Account $slot/$count] Registering + filling live $reg guest...", LogSeverity.INFO)
+            val (regOutcome, err) = attemptLiveGuestRegister(httpClient, reg, effectiveGuild, ver, overrides)
+            if (regOutcome != null) {
                 rlRounds = 0
                 fails = 0
+                val acc = regOutcome.account
                 created += acc
+                // Match main.py _mini_save_json_only: save accounts.json + diverse devices.json (not premature token_cache)
                 repository.upsertAccount(acc)
-                repository.saveTokenCacheEntry(acc)
-                repository.saveDeviceEntry(
-                    acc.uid,
-                    acc.deviceId,
-                    acc.ip,
-                    if (reg == "IND") "samsung SM-A155F" else "HONOR LGN-LX2"
+                val adDevId = deterministicAdDeviceId(acc.uid)
+                val diverseProfile = WorkspaceDataRepository.pickDiverseDeviceSpec(
+                    seedKey = acc.uid,
+                    deviceId = adDevId,
+                    clientIp = acc.ip,
+                    preferredModel = if (reg == "IND") "SM-A155F" else "HONOR LGN-LX2"
                 )
+                repository.saveDeviceEntry(acc.uid, diverseProfile)
+                val bTag = if (regOutcome.bioOk) "BIO:OK" else "BIO:NO"
+                val bnTag = if (regOutcome.bannerOk) "BAN:OK" else "BAN:NO"
+                val hmTag = if (regOutcome.homorOk) "HMR:OK" else "HMR:NO"
                 onLog(
-                    "✔ [$slot/$count] LIVE: ${acc.name} | UID:${acc.uid} | LV.${acc.level} | GW:${acc.functionalAddr}",
+                    "✔ [$slot/$count] ${acc.name} | UID:${acc.uid} | LV.${acc.level} | $bTag $bnTag $hmTag",
                     LogSeverity.SUCCESS
                 )
                 slot++
-                delay(bypassTimingJitterMs(450L, 180L, overrides))
+                delay(bypassTimingJitterMs(500L, 180L, overrides))
             } else if (err == "RATE_LIMIT") {
                 rlRounds++
                 if (rlRounds > 4) {
@@ -175,8 +212,22 @@ class GarenaAccountEngine(
             }
         }
 
-        onLog("🎉 Guest Generator complete: ${created.size}/$count live account(s) saved encrypted.", LogSeverity.SUCCESS)
-        created
+        val finalAccounts = if (created.isNotEmpty() && effectiveGuild.isNotBlank() && effectiveGuild != "0") {
+            autoJoinGuildBatch(
+                httpClient = httpClient,
+                accounts = created,
+                guildId = effectiveGuild,
+                ver = ver,
+                overrides = overrides,
+                refreshExternalSessions = true,
+                onLog = onLog
+            )
+        } else {
+            created
+        }
+
+        onLog("🎉 Guest Generator complete: ${finalAccounts.size}/$count live account(s) saved encrypted.", LogSeverity.SUCCESS)
+        finalAccounts
     }
 
     suspend fun runAutomationSession(
@@ -190,7 +241,8 @@ class GarenaAccountEngine(
         onSquadsUpdated: (List<ActiveSquadInfo>) -> Unit,
         onGloryEarned: (Long) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val reg = region.uppercase().ifBlank { "IND" }
+        val rawReg = region.uppercase().ifBlank { "IND" }
+        val reg = if (rawReg == "IN") "IND" else rawReg
         val count = requestedCount.coerceIn(1, 25)
         val effectiveGuild = when {
             guildId == "0" -> "0"
@@ -218,7 +270,7 @@ class GarenaAccountEngine(
         val regionMatchedPool = existingPool.filter { it.region.equals(reg, ignoreCase = true) }
             .ifEmpty { existingPool }
 
-        val activeAccounts = mutableListOf<BotAccount>()
+        val preparedAccounts = mutableListOf<BotAccount>()
 
         if (useExistingOnly) {
             val loaded = existingPool.take(count)
@@ -226,18 +278,15 @@ class GarenaAccountEngine(
                 onLog("✖ accounts.json is empty. Upload accounts.json in Admin Vault or choose Create New.", LogSeverity.ERROR)
                 return@withContext
             }
-            onLog(
-                "✔ Loaded ${loaded.size} account(s) from encrypted vault. Verifying sessions...",
-                LogSeverity.SUCCESS
-            )
+            onLog("═══ PHASE 1: VERIFY & SETUP EXISTING ACCOUNTS (${loaded.size}) ═══", LogSeverity.ACCENT)
             loaded.forEachIndexed { index, rawAcc ->
                 if (!currentCoroutineContext().isActive) return@withContext
-                var updated = if (effectiveGuild.isNotBlank() && effectiveGuild != "0") {
-                    rawAcc.copy(clanId = effectiveGuild, sourceLabel = "ACCOUNTS.JSON")
-                } else {
-                    rawAcc.copy(sourceLabel = "ACCOUNTS.JSON")
-                }
-                if (hasNet && (updated.jwtToken.isBlank() || updated.accessToken.isBlank() || updated.aesAkHex.isBlank())) {
+                var updated = rawAcc.copy(sourceLabel = "ACCOUNTS.JSON")
+                val needsRefresh = updated.jwtToken.isBlank() ||
+                    updated.accessToken.isBlank() ||
+                    updated.aesAkHex.isBlank() ||
+                    isJwtExpiredOrNearExpiry(updated.jwtToken)
+                if (hasNet && needsRefresh) {
                     val (refreshed, banMsg) = refreshExistingAccountSession(httpClient, updated, ver, overrides)
                     if (banMsg != null) {
                         onLog("🚫 [${index + 1}/${loaded.size}] Skipping banned account ${updated.name}: $banMsg", LogSeverity.ERROR)
@@ -249,30 +298,11 @@ class GarenaAccountEngine(
                         repository.saveTokenCacheEntry(refreshed)
                     }
                 }
-                if (hasNet && updated.jwtToken.isNotBlank()) {
-                    val baseUrl = updated.serverUrl.ifBlank {
-                        if (updated.region.equals("IND", true)) "https://clientbp.freefireind.in"
-                        else "https://clientbp.ppmainecoonghj.com"
-                    }
-                    if (overrides.enableHomorSkill) {
-                        initHomorRoles(httpClient, baseUrl, updated.jwtToken, ver.releaseVersion, overrides)
-                    }
-                    if (effectiveGuild.isNotBlank() && effectiveGuild != "0") {
-                        val directJoined = sendRequestJoinClan(httpClient, baseUrl, updated.jwtToken, effectiveGuild, ver.releaseVersion, overrides)
-                        if (!directJoined && overrides.clanJoinApiUrl.isNotBlank()) {
-                            val apiJoined = joinClanViaFallbackApi(httpClient, updated.uid, updated.password, effectiveGuild, updated.region, overrides)
-                            if (apiJoined) {
-                                delay(bypassTimingJitterMs(650L, 180L, overrides))
-                                refreshExistingAccountSession(httpClient, updated, ver, overrides).first?.let {
-                                    updated = it
-                                    repository.upsertAccount(it)
-                                    repository.saveTokenCacheEntry(it)
-                                }
-                            }
-                        }
-                    }
+                if (hasNet && updated.jwtToken.isNotBlank() && overrides.enableHomorSkill) {
+                    val baseUrl = resolveClanUrlForRegion(extractRegionFromJwt(updated.jwtToken) ?: updated.region)
+                    initHomorRoles(httpClient, updated.serverUrl.ifBlank { baseUrl }, updated.jwtToken, ver.releaseVersion, overrides)
                 }
-                activeAccounts += updated
+                preparedAccounts += updated
                 onLog(
                     "  [✔ ${index + 1}/${loaded.size}] ${updated.name} | UID:${updated.uid} | ${updated.region} | GW:${updated.functionalAddr}",
                     LogSeverity.SUCCESS
@@ -280,6 +310,7 @@ class GarenaAccountEngine(
                 delay(bypassTimingJitterMs(150L, 60L, overrides))
             }
         } else {
+            onLog("═══ PHASE 1: GENERATE & FILL GUEST ACCOUNTS (BIO / BANNER / HOMOR) ═══", LogSeverity.ACCENT)
             var liveCreatedCount = 0
             var recoveredCount = 0
             var rlRounds = 0
@@ -287,13 +318,12 @@ class GarenaAccountEngine(
             var slot = 1
 
             while (slot <= count && currentCoroutineContext().isActive && !banAborted) {
-                onLog("⌛ [$slot/$count] Creating & activating live Garena guest...", LogSeverity.INFO)
+                onLog("⌛ [$slot/$count] Registering + filling live Garena guest...", LogSeverity.INFO)
 
                 var account: BotAccount? = null
                 var failReason = "Gateway timeout"
                 if (hasNet) {
-                    val (created, err) = attemptLiveGuestRegister(httpClient, reg, effectiveGuild, ver, overrides)
-                    account = created
+                    val (regOutcome, err) = attemptLiveGuestRegister(httpClient, reg, effectiveGuild, ver, overrides, onLog)
                     if (err != null) failReason = err
 
                     if (err == "RATE_LIMIT") {
@@ -313,19 +343,24 @@ class GarenaAccountEngine(
                         onLog("🚫 $err — halting registration to protect IP/device!", LogSeverity.ERROR)
                     }
 
-                    if (account != null) {
+                    if (regOutcome != null) {
                         rlRounds = 0
                         liveCreatedCount++
+                        account = regOutcome.account
                         repository.upsertAccount(account)
-                        repository.saveTokenCacheEntry(account)
-                        repository.saveDeviceEntry(
-                            account.uid,
-                            account.deviceId,
-                            account.ip,
-                            if (reg == "IND") "samsung SM-A155F" else "HONOR LGN-LX2"
+                        val adDevId = deterministicAdDeviceId(account.uid)
+                        val diverseProfile = WorkspaceDataRepository.pickDiverseDeviceSpec(
+                            seedKey = account.uid,
+                            deviceId = adDevId,
+                            clientIp = account.ip,
+                            preferredModel = if (reg == "IND") "SM-A155F" else "HONOR LGN-LX2"
                         )
+                        repository.saveDeviceEntry(account.uid, diverseProfile)
+                        val bTag = if (regOutcome.bioOk) "BIO:OK" else "BIO:NO"
+                        val bnTag = if (regOutcome.bannerOk) "BAN:OK" else "BAN:NO"
+                        val hmTag = if (regOutcome.homorOk) "HMR:OK" else "HMR:NO"
                         onLog(
-                            "✔ [$slot/$count] LIVE: ${account.name} | UID:${account.uid} | LV.${account.level} | GW:${account.functionalAddr}",
+                            "✔ [$slot/$count] LIVE: ${account.name} | UID:${account.uid} | LV.${account.level} | $bTag $bnTag $hmTag",
                             LogSeverity.SUCCESS
                         )
                     }
@@ -338,30 +373,18 @@ class GarenaAccountEngine(
                         ?: existingPool.getOrNull((slot - 1) % existingPool.size.coerceAtLeast(1))
                     if (autoFallback && poolCandidate != null) {
                         recoveredCount++
-                        var activated = poolCandidate.copy(
-                            clanId = if (effectiveGuild.isNotBlank() && effectiveGuild != "0") effectiveGuild else poolCandidate.clanId,
-                            sourceLabel = "POOL-VERIFIED"
-                        )
-                        if (hasNet && (activated.jwtToken.isBlank() || activated.aesAkHex.isBlank())) {
-                            refreshExistingAccountSession(httpClient, activated, ver, overrides).first?.let {
-                                activated = it
-                            }
-                        }
-                        if (hasNet && effectiveGuild.isNotBlank() && effectiveGuild != "0" && activated.jwtToken.isNotBlank()) {
-                            val directJoined = sendRequestJoinClan(httpClient, activated.serverUrl, activated.jwtToken, effectiveGuild, ver.releaseVersion, overrides)
-                            if (!directJoined && overrides.clanJoinApiUrl.isNotBlank()) {
-                                val apiJoined = joinClanViaFallbackApi(httpClient, activated.uid, activated.password, effectiveGuild, activated.region, overrides)
-                                if (apiJoined) {
-                                    delay(bypassTimingJitterMs(650L, 180L, overrides))
-                                    refreshExistingAccountSession(httpClient, activated, ver, overrides).first?.let {
-                                        activated = it
-                                    }
-                                }
+                        var activated = poolCandidate.copy(sourceLabel = "POOL-VERIFIED")
+                        if (hasNet && (activated.jwtToken.isBlank() || activated.aesAkHex.isBlank() || isJwtExpiredOrNearExpiry(activated.jwtToken))) {
+                            val (refreshed, banMsg) = refreshExistingAccountSession(httpClient, activated, ver, overrides)
+                            if (banMsg == null && refreshed != null) {
+                                activated = refreshed
+                                repository.upsertAccount(activated)
+                                repository.saveTokenCacheEntry(activated)
                             }
                         }
                         account = activated
                         onLog(
-                            "⚠ [$slot/$count] Live reg ($failReason) -> activated verified ${activated.name} (${activated.uid})",
+                            "⚠ [$slot/$count] Live reg ($failReason) -> verified pool ${activated.name} (${activated.uid})",
                             LogSeverity.WARNING
                         )
                     } else {
@@ -370,25 +393,41 @@ class GarenaAccountEngine(
                 }
 
                 if (account != null) {
-                    activeAccounts += account
+                    preparedAccounts += account
                 }
                 slot++
                 if (!banAborted) {
-                    delay(bypassTimingJitterMs(450L, 180L, overrides))
+                    delay(bypassTimingJitterMs(500L, 180L, overrides))
                 }
             }
 
             onLog(
-                "✔ Session ready: ${activeAccounts.size}/$count bots ($liveCreatedCount live created, $recoveredCount verified pool)",
+                "✔ Phase 1 complete: ${preparedAccounts.size}/$count accounts saved ($liveCreatedCount live, $recoveredCount verified pool)",
                 LogSeverity.SUCCESS
             )
         }
 
-        if (activeAccounts.isEmpty()) {
+        if (preparedAccounts.isEmpty()) {
             onLog("✖ Could not initialize bots. Verify internet connectivity or enable Auto-Fallback.", LogSeverity.ERROR)
             return@withContext
         }
 
+        // Phase 2: Staged Guild Auto-Join with clan_state.json deduplication (NEVER inside registration loop!)
+        val activeAccounts = if (hasNet && effectiveGuild.isNotBlank() && effectiveGuild != "0") {
+            autoJoinGuildBatch(
+                httpClient = httpClient,
+                accounts = preparedAccounts,
+                guildId = effectiveGuild,
+                ver = ver,
+                overrides = overrides,
+                refreshExternalSessions = true,
+                onLog = onLog
+            )
+        } else {
+            preparedAccounts
+        }
+
+        onLog("═══ PHASE 3: SQUAD BOOT (${activeAccounts.size} BOTS -> ${(activeAccounts.size + 3) / 4} SQUAD) ═══", LogSeverity.ACCENT)
         runContinuousSquadWorkers(
             httpClient = httpClient,
             region = reg,
@@ -401,6 +440,142 @@ class GarenaAccountEngine(
             onSquadsUpdated = onSquadsUpdated,
             onGloryEarned = onGloryEarned
         )
+    }
+
+    /**
+     * SafePlay / Anti-Ban Phase 2 Guild Auto-Join aligned 1:1 with main.py:
+     * 1) Checks clan_state.json first to NEVER re-send join requests for already-joined accounts.
+     * 2) Waits SafePlay stabilization delay so brand-new guest accounts are not flagged for 0ms guild spam.
+     * 3) Calls _MINI_CLAN_JOIN_API (ariyan-join) FIRST when configured (matching main.py lines 4287-4366),
+     *    collecting failed UIDs for /RequestJoinClan fallback (br_engine.py).
+     * 4) Falls back to Direct /RequestJoinClan ONLY for failed UIDs or when ariyan-join is unconfigured,
+     *    and only refreshes session cleanly if local JWT is missing/expired (avoiding dual-login ban).
+     */
+    private suspend fun autoJoinGuildBatch(
+        httpClient: OkHttpClient,
+        accounts: List<BotAccount>,
+        guildId: String,
+        ver: VersionConfig,
+        overrides: VaultRuntimeOverrides,
+        refreshExternalSessions: Boolean,
+        onLog: (String, LogSeverity) -> Unit
+    ): List<BotAccount> {
+        onLog("═══ PHASE 2: GUILD AUTO-JOIN ($guildId • SAFEPLAY ANTI-BAN) ═══", LogSeverity.ACCENT)
+        val alreadyJoinedSet = repository.loadJoinedClanUids().toMutableSet()
+        val updatedList = MutableList(accounts.size) { accounts[it] }
+        var joinedNow = 0
+        var skippedDedup = 0
+        var banHalted = false
+
+        // Anti-ban cooldown after registration/setup before sending guild join packets
+        val preJoinPauseMs = if (overrides.safePlayMode) {
+            bypassTimingJitterMs(2400L, 600L, overrides)
+        } else {
+            600L
+        }
+        onLog("🛡️ [SafePlay] Stabilizing session (${preJoinPauseMs}ms) before guild join...", LogSeverity.INFO)
+        delay(preJoinPauseMs)
+
+        var joinApiDeadForBatch = false
+
+        for ((idx, rawAcc) in accounts.withIndex()) {
+            if (!currentCoroutineContext().isActive || banHalted) break
+            val alreadyMarked = rawAcc.uid in alreadyJoinedSet ||
+                (rawAcc.accountId.isNotBlank() && rawAcc.accountId in alreadyJoinedSet)
+            if (alreadyMarked) {
+                skippedDedup++
+                val syncedAcc = if (rawAcc.clanId == guildId) rawAcc else rawAcc.copy(clanId = guildId)
+                updatedList[idx] = syncedAcc
+                onLog("  [CLAN SKIP] ${rawAcc.name} (${rawAcc.uid}) already joined (clan_state.json)", LogSeverity.INFO)
+                continue
+            }
+
+            var joined = false
+            // Step A (main.py:4296): Try _MINI_CLAN_JOIN_API (ariyan-join) first when configured & live
+            if (overrides.clanJoinApiUrl.isNotBlank() && !joinApiDeadForBatch) {
+                when (joinClanViaFallbackApi(httpClient, rawAcc.uid, rawAcc.password, guildId, rawAcc.region, overrides)) {
+                    ExternalClanApiResult.JOINED -> {
+                        joined = true
+                        joinedNow++
+                        var withClan = rawAcc.copy(clanId = guildId)
+                        if (refreshExternalSessions && (withClan.jwtToken.isBlank() || withClan.aesAkHex.isBlank() || isJwtExpiredOrNearExpiry(withClan.jwtToken))) {
+                            delay(bypassTimingJitterMs(2200L, 500L, overrides))
+                            val (refreshed, banMsg) = refreshExistingAccountSession(httpClient, withClan, ver, overrides)
+                            if (banMsg != null) {
+                                onLog("🚫 [${withClan.name}] Post-join session check warning: $banMsg", LogSeverity.WARNING)
+                            } else if (refreshed != null) {
+                                withClan = refreshed.copy(clanId = guildId)
+                            }
+                        }
+                        updatedList[idx] = withClan
+                        repository.markClanJoined(rawAcc.uid, rawAcc.accountId)
+                        repository.upsertAccount(withClan)
+                        alreadyJoinedSet += rawAcc.uid
+                        onLog("  [✔ CLAN API] Joined $guildId: ${rawAcc.name} (${rawAcc.uid})", LogSeverity.SUCCESS)
+                    }
+                    ExternalClanApiResult.DEAD_ENDPOINT -> {
+                        joinApiDeadForBatch = true
+                        onLog("  ↻ [CLAN API] External join endpoint offline (HTTP 404) — switching to Direct /RequestJoinClan...", LogSeverity.INFO)
+                    }
+                    ExternalClanApiResult.FAILED -> Unit
+                }
+            }
+
+            // Step B (main.py:4363 / br_engine.py:2955): Direct /RequestJoinClan fallback for failed UIDs
+            if (!joined && !banHalted && rawAcc.jwtToken.isNotBlank()) {
+                if (overrides.clanJoinApiUrl.isNotBlank() && !joinApiDeadForBatch) {
+                    delay(bypassTimingJitterMs(1200L, 350L, overrides))
+                }
+                val directResult = sendRequestJoinClan(
+                    client = httpClient,
+                    jwt = rawAcc.jwtToken,
+                    fallbackRegion = rawAcc.region,
+                    guildId = guildId,
+                    releaseVersion = ver.releaseVersion,
+                    overrides = overrides,
+                    serverUrl = rawAcc.serverUrl
+                )
+                when (directResult) {
+                    DirectClanJoinResult.JOINED, DirectClanJoinResult.ALREADY_IN -> {
+                        joined = true
+                        joinedNow++
+                        val withClan = rawAcc.copy(clanId = guildId)
+                        updatedList[idx] = withClan
+                        repository.markClanJoined(rawAcc.uid, rawAcc.accountId)
+                        repository.upsertAccount(withClan)
+                        alreadyJoinedSet += rawAcc.uid
+                        val tag = if (directResult == DirectClanJoinResult.ALREADY_IN) "ALREADY IN" else "DIRECT"
+                        onLog("  [✔ CLAN $tag] $guildId: ${rawAcc.name} (${rawAcc.uid})", LogSeverity.SUCCESS)
+                    }
+                    DirectClanJoinResult.BANNED -> {
+                        banHalted = true
+                        onLog(
+                            "🚫 [CLAN BAN-GUARD] Server flagged ${rawAcc.name} (${rawAcc.uid}) during guild join — halting remaining joins!",
+                            LogSeverity.ERROR
+                        )
+                    }
+                    DirectClanJoinResult.FAILED -> Unit
+                }
+            }
+
+            if (!joined && !banHalted) {
+                onLog("  [⚠ CLAN] Join pending/deferred for ${rawAcc.name} (${rawAcc.uid})", LogSeverity.WARNING)
+            }
+            if (!banHalted && idx < accounts.lastIndex) {
+                val perAccountGap = if (overrides.safePlayMode) {
+                    bypassTimingJitterMs(1600L, 450L, overrides)
+                } else {
+                    650L
+                }
+                delay(perAccountGap)
+            }
+        }
+
+        onLog(
+            "✔ Guild Join Summary ($guildId): +$joinedNow joined, $skippedDedup skipped (already in clan_state)",
+            LogSeverity.SUCCESS
+        )
+        return updatedList
     }
 
     private suspend fun runContinuousSquadWorkers(
@@ -1019,7 +1194,7 @@ class GarenaAccountEngine(
                                 val ux = sin(heading)
                                 val uz = cos(heading)
                                 val want = atan2(dx, dz)
-                                val diff = ((want - heading + Math.PI) % (2.0 * Math.PI)) - Math.PI
+                                val diff = wrapAngleRad(want - heading)
                                 val maxTurn = Math.toRadians(18.0)
                                 heading += max(-maxTurn, min(maxTurn, diff))
                                 val step = 450.0 * (0.85 + random.nextDouble() * 0.2) * dtMs / 100.0
@@ -1183,7 +1358,28 @@ class GarenaAccountEngine(
     }
 
     private fun resolveGaSv(overrides: VaultRuntimeOverrides): String =
-        overrides.customXGaSv.ifBlank { (System.currentTimeMillis() / 1000L).toString() }
+        overrides.customXGaSv.ifBlank { (syncedNowMs() / 1000L).toString() }
+
+    private fun syncedNowMs(): Long = System.currentTimeMillis() + utcOffsetMs.get()
+
+    private fun currentServerUtcString(client: OkHttpClient): String {
+        if (!utcSynced) {
+            utcSynced = true
+            runCatching {
+                val req = Request.Builder().url("https://www.google.com").head().build()
+                executeDirect(client, req) { resp ->
+                    val dateHdr = resp.header("Date") ?: return@executeDirect
+                    val rfc = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+                    val parsed = rfc.parse(dateHdr)?.time ?: return@executeDirect
+                    utcOffsetMs.set(parsed - System.currentTimeMillis())
+                }
+            }
+        }
+        val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return df.format(Date(syncedNowMs()))
+    }
 
     /**
      * Exact POST /Ping binary heartbeat matching br_engine.py:send_ping (lines 1921-1939).
@@ -1218,7 +1414,7 @@ class GarenaAccountEngine(
 
     private fun defaultVersionConfig(region: String, overrides: VaultRuntimeOverrides): VersionConfig {
         val isIndia = region.uppercase() in listOf("IND", "IN")
-        val remVer = overrides.gameVersion.takeIf { it.startsWith("1.134") } ?: "1.134.14"
+        val remVer = overrides.gameVersion.takeIf { it.startsWith("1.134") } ?: "1.134.21"
         return VersionConfig(
             releaseVersion = overrides.releaseVersion,
             remoteVersion = remVer,
@@ -1226,7 +1422,7 @@ class GarenaAccountEngine(
                 .ifBlank { "https://loginbp.ppmainecoonghj.com" },
             apiBase = overrides.urlGuestRegister.substringBefore("/api/").trimEnd('/')
                 .ifBlank { "https://100067.connect.garena.com" },
-            vercfgSign = if (isIndia) "1.6168622e0868ddbd" else "1.7808b26c4b1c200c"
+            vercfgSign = if (isIndia) "1.763c4ba554933976" else "1.ca0297f5195a4bdf"
         )
     }
 
@@ -1303,7 +1499,7 @@ class GarenaAccountEngine(
         return "02-$uuid"
     }
 
-    private fun refreshExistingAccountSession(
+    private suspend fun refreshExistingAccountSession(
         client: OkHttpClient,
         account: BotAccount,
         ver: VersionConfig,
@@ -1311,40 +1507,18 @@ class GarenaAccountEngine(
     ): Pair<BotAccount?, String?> {
         return runCatching {
             val reg = account.region.uppercase().ifBlank { "BD" }
-            val ua = buildUserAgent(reg, ver.remoteVersion, overrides)
+            val unityUa = UNITY_PLAYER_UA
+            val oauthUa = buildOAuthUserAgent(reg, ver.remoteVersion, overrides)
             val tokDevId = account.deviceId.ifBlank { deterministicTokenDeviceId(account.uid) }
             val jsonMedia = "application/json; charset=utf-8".toMediaType()
             val effectiveCookie = overrides.customCookie.ifBlank { GarenaPacketCodec.DATADOME_SHARED_COOKIE }
-            val apiBase = ver.apiBase.ifBlank { "https://100067.connect.garena.com" }
+            val banCodes = setOf(1013L, 1014L, 1015L, 10013L, 10014L, 10015L, 4026531857L)
+            val banWords = listOf("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted")
 
-            // Try v2 HMAC-signed token:grant first (using consistent saved 02-uuid device_id), fall back to legacy form
-            val v2Payload =
-                """{"client_id":100067,"client_secret":"${CryptoUtils.HEX_KEY}","client_type":2,"device_id":"$tokDevId","password":"${account.password}","response_type":"token","uid":${account.uid}}"""
-            val v2Sig = CryptoUtils.hmacSha256Hex(v2Payload)
-            val v2Req = Request.Builder()
-                .url("$apiBase/api/v2/oauth/guest/token:grant")
-                .header("Connection", "Keep-Alive")
-                .header("Accept", "application/json")
-                .header("User-Agent", ua)
-                .header("Authorization", "Signature $v2Sig")
-                .header("Cookie", effectiveCookie)
-                .header("X-GA-SV", resolveGaSv(overrides))
-                .header("ReleaseVersion", ver.releaseVersion)
-                .post(v2Payload.toRequestBody(jsonMedia))
-                .build()
-
-            var accessAndOpen = runCatching {
-                executeDirect(client, v2Req) { resp ->
-                    if (!resp.isSuccessful) return@executeDirect null
-                    val obj = JSONObject(resp.body?.string().orEmpty())
-                    val data = obj.optJSONObject("data") ?: obj
-                    val at = data.optString("access_token")
-                    val oid = data.optString("open_id")
-                    if (at.isBlank() || oid.isBlank()) null else at to oid
-                }
-            }.getOrNull()
-
-            if (accessAndOpen == null) {
+            // 1. Legacy Dalvik /oauth/guest/token/grant FIRST (exact br_engine.py:1035-1065) + ban code detection
+            var tokenOutcomeBan: String? = null
+            val (_, v2TokUrl, legacyTokUrl) = resolveTokenGrantUrls(ver.apiBase, overrides)
+            var accessAndOpen: Pair<String, String>? = runCatching {
                 val form = FormBody.Builder()
                     .add("uid", account.uid)
                     .add("password", account.password)
@@ -1354,52 +1528,127 @@ class GarenaAccountEngine(
                     .add("client_id", "100067")
                     .build()
                 val tokReq = Request.Builder()
-                    .url(overrides.urlTokenGrantLegacy)
-                    .header("User-Agent", ua)
+                    .url(legacyTokUrl)
+                    .header("User-Agent", DALVIK_USER_AGENT)
+                    .header("Accept-Encoding", "gzip, deflate, br")
+                    .header("Connection", "close")
                     .post(form)
                     .build()
-                accessAndOpen = executeDirect(client, tokReq) { resp ->
+                executeDirect(client, tokReq) { resp ->
+                    if (resp.code == 403) {
+                        tokenOutcomeBan = "Account suspended/banned (HTTP 403)"
+                        return@executeDirect null
+                    }
                     if (!resp.isSuccessful) return@executeDirect null
-                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    val obj = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+                        ?: return@executeDirect null
                     val at = obj.optString("access_token").ifBlank { obj.optJSONObject("data")?.optString("access_token").orEmpty() }
                     val oid = obj.optString("open_id").ifBlank { obj.optJSONObject("data")?.optString("open_id").orEmpty() }
-                    if (at.isBlank() || oid.isBlank()) null else at to oid
+                    if (at.isNotBlank() && oid.isNotBlank()) return@executeDirect at to oid
+                    val errCode = obj.optLong("error_code", obj.optLong("code", obj.optLong("errno", 0L)))
+                    val errMsg = (obj.optString("error_message").ifBlank { obj.optString("msg") }).lowercase()
+                    if (errCode in banCodes || banWords.any { errMsg.contains(it) }) {
+                        tokenOutcomeBan = "Account suspended/banned (code=$errCode)"
+                    }
+                    null
+                }
+            }.getOrNull()
+
+            if (tokenOutcomeBan != null) {
+                return null to tokenOutcomeBan
+            }
+
+            // 2. Fallback to v2 HMAC-signed token:grant ONLY if legacy returned non-ban miss
+            if (accessAndOpen == null) {
+                val v2Payload =
+                    """{"client_id":100067,"client_secret":"${CryptoUtils.HEX_KEY}","client_type":2,"device_id":"$tokDevId","password":"${account.password}","response_type":"token","uid":${account.uid}}"""
+                val v2Sig = CryptoUtils.hmacSha256Hex(v2Payload)
+                for (sendCookie in listOf(true, false)) {
+                    val v2Builder = Request.Builder()
+                        .url(v2TokUrl)
+                        .header("Connection", "Keep-Alive")
+                        .header("Accept", "application/json")
+                        .header("Accept-Encoding", "gzip")
+                        .header("User-Agent", oauthUa)
+                        .header("Authorization", "Signature $v2Sig")
+                    if (sendCookie) v2Builder.header("Cookie", effectiveCookie)
+                    accessAndOpen = runCatching {
+                        executeDirect(client, v2Builder.post(v2Payload.toRequestBody(jsonMedia)).build()) { resp ->
+                            if (!resp.isSuccessful) return@executeDirect null
+                            val (at, oid, err) = parseTokenGrantJson(resp.body?.string().orEmpty())
+                            if (err?.startsWith("BANNED:") == true) {
+                                tokenOutcomeBan = err.removePrefix("BANNED:")
+                                return@executeDirect null
+                            }
+                            if (err != null || at.isBlank() || oid.isBlank()) null else at to oid
+                        }
+                    }.getOrNull()
+                    if (accessAndOpen != null || tokenOutcomeBan != null) break
                 }
             }
 
+            if (tokenOutcomeBan != null) {
+                return null to tokenOutcomeBan
+            }
             val (accessToken, openId) = accessAndOpen ?: return null to null
 
-            val langCode = if (reg == "BD") "bn" else if (reg == "IND") "hi" else "en"
-            val devId = deterministicAdDeviceId(account.uid)
+            val langCode = if (reg == "BD") "bn" else if (reg == "IND" || reg == "IN") "hi" else "en"
+            val adDevId = deterministicAdDeviceId(account.uid)
             val stableIp = account.ip.ifBlank { randomRegionalIp(reg) }
+            val loadedProfile = repository.loadDeviceProfile(account.uid)
+                ?: WorkspaceDataRepository.pickDiverseDeviceSpec(account.uid, adDevId, stableIp)
+            val effectiveProfile = loadedProfile.copy(
+                uniqueDeviceId = loadedProfile.uniqueDeviceId.ifBlank { adDevId },
+                clientIp = loadedProfile.clientIp.ifBlank { stableIp }
+            )
+            val utcTimeStr = currentServerUtcString(client)
             val (encLogin, _) = GarenaPacketCodec.buildLoginAndDataPayloads(
                 accessToken = accessToken,
                 openId = openId,
                 gameVersion = ver.remoteVersion,
                 langCode = langCode,
                 region = reg,
-                clientIp = stableIp,
-                deviceId = devId,
-                vercfgSign = ver.vercfgSign
+                clientIp = effectiveProfile.clientIp,
+                deviceId = effectiveProfile.uniqueDeviceId,
+                vercfgSign = ver.vercfgSign,
+                deviceProfile = effectiveProfile,
+                serverTimeStrUtc = utcTimeStr
             )
 
+            // Use br_engine.py UnityPlayer/2018.4.12f1 + application/x-www-form-urlencoded for existing runtime login
+            val majorLoginUrl = resolveMajorUrl(
+                verMajorBase = ver.majorBase,
+                overrideUrl = overrides.urlMajorLogin,
+                defaultOverrideUrl = VaultRuntimeOverrides().urlMajorLogin,
+                endpointPath = "MajorLogin"
+            )
             val outcome = executeMajorLogin(
                 client = client,
-                url = "${ver.majorBase}/MajorLogin",
+                url = majorLoginUrl,
                 releaseVersion = ver.releaseVersion,
-                ua = ua,
+                ua = unityUa,
                 accessToken = "",
                 overrides = overrides,
-                payload = encLogin
+                payload = encLogin,
+                useFormContentType = true
             )
             if (outcome.banReason != null) {
                 return null to outcome.banReason
             }
             val parsed = outcome.parsed ?: return null to null
             val clientBase = (parsed.url?.trimEnd('/')).orEmpty().ifBlank {
-                if (reg == "IND") "https://clientbp.freefireind.in" else "https://clientbp.ppmainecoonghj.com"
+                resolveClanUrlForRegion(reg)
             }
-            val loginData = executeGetLoginData(client, "$clientBase/GetLoginData", parsed.jwt, ver.releaseVersion, ua, overrides, encLogin)
+            val loginData = executeGetLoginData(
+                client = client,
+                url = "$clientBase/GetLoginData",
+                jwt = parsed.jwt,
+                releaseVersion = ver.releaseVersion,
+                ua = unityUa,
+                overrides = overrides,
+                payload = encLogin,
+                useFormContentType = true
+            )
 
             val resolvedId = loginData?.accountId ?: parsed.accountId ?: extractAccountIdFromJwt(parsed.jwt)
                 ?: account.accountId.toLongOrNull() ?: 0L
@@ -1408,7 +1657,7 @@ class GarenaAccountEngine(
                 accountId = resolvedId.toString(),
                 name = loginData?.nickname ?: account.name,
                 level = loginData?.level ?: account.level,
-                ip = stableIp,
+                ip = effectiveProfile.clientIp,
                 deviceId = tokDevId,
                 jwtToken = parsed.jwt,
                 accessToken = accessToken,
@@ -1417,51 +1666,69 @@ class GarenaAccountEngine(
                 informationalAddr = loginData?.informationalAddr ?: account.informationalAddr.ifBlank { "202.81.106.13:39801" },
                 aesAkHex = parsed.aesKeyBytes?.let { CryptoUtils.bytesToHex(it) } ?: account.aesAkHex,
                 ivIHex = parsed.aesIvBytes?.let { CryptoUtils.bytesToHex(it) } ?: account.ivIHex,
-                serverTime = parsed.serverTime ?: (System.currentTimeMillis() / 1000L)
+                serverTime = parsed.serverTime ?: (syncedNowMs() / 1000L)
             ) to null
         }.getOrElse { null to null }
     }
 
     /**
-     * Exact guest registration & activation pipeline matching main.py:_mini_register_one (lines 3912-4075).
+     * Exact guest registration & activation pipeline matching main.py:_mini_register_one (lines 3912-4075),
+     * hardened with cookie-less DataDome retries and Dalvik legacy /oauth/guest/register & token/grant fallbacks.
      */
     private fun attemptLiveGuestRegister(
         client: OkHttpClient,
         region: String,
         guildId: String,
         ver: VersionConfig,
-        overrides: VaultRuntimeOverrides
-    ): Pair<BotAccount?, String?> {
+        overrides: VaultRuntimeOverrides,
+        onLog: (String, LogSeverity) -> Unit = { _, _ -> }
+    ): Pair<RegisteredGuestOutcome?, String?> {
         return try {
-            val reg = region.uppercase().ifBlank { "BD" }
+            val rawReg = region.uppercase().ifBlank { "BD" }
+            val reg = if (rawReg == "IN") "IND" else rawReg
             val pfx = overrides.nickPrefix.ifBlank { "SR" }
-            val digits6 = String.format("%06d", random.nextInt(1_000_000))
-            val nickCandidates = listOf("$pfx$digits6", "${pfx}_${digits6.take(4)}", "SR${100000 + random.nextInt(899999)}")
+            val digitLen = overrides.nickDigitCount.coerceIn(3, 8)
+            val bound = Math.pow(10.0, digitLen.toDouble()).toInt().coerceAtLeast(1000)
+            val digits = String.format(Locale.US, "%0${digitLen}d", random.nextInt(bound))
+            val altDigits = String.format(Locale.US, "%06d", random.nextInt(1_000_000))
+            val nickCandidates = listOf(
+                "$pfx$digits".take(12),
+                "${pfx}_${altDigits.take(4)}".take(12),
+                "SR${100000 + random.nextInt(899999)}"
+            ).distinct()
             val password = "SR24_${randomMixedAlphaNum(8)}"
             val clientIp = randomRegionalIp(reg)
-            val ua = buildUserAgent(reg, ver.remoteVersion, overrides)
+            val ua = buildOAuthUserAgent(reg, ver.remoteVersion, overrides)
 
-            val apiBase = ver.apiBase.ifBlank { "https://100067.connect.garena.com" }
-            val regUrl = "$apiBase/api/v2/oauth/guest:register"
-            val tokUrl = "$apiBase/api/v2/oauth/guest/token:grant"
+            val guestRegUrls = resolveGuestRegisterUrls(ver.apiBase, overrides)
+            val (v2TokPrimaryUrl, v2TokDefaultUrl, legacyTokUrl) = resolveTokenGrantUrls(ver.apiBase, overrides)
+            val majorBase = ver.majorBase.trimEnd('/').ifBlank { "https://loginbp.ppmainecoonghj.com" }
+            val defaults = VaultRuntimeOverrides()
+            val majorRegUrl = resolveMajorUrl(majorBase, overrides.urlMajorRegister, defaults.urlMajorRegister, "MajorRegister")
+            val majorLoginUrl = resolveMajorUrl(majorBase, overrides.urlMajorLogin, defaults.urlMajorLogin, "MajorLogin")
+            val chooseRegionUrl = "$majorBase/ChooseRegion"
 
-            // 1. OAuth Guest Register (Datadome cookie + HMAC Signature matching main.py line 3931-3947)
             val regPayload = """{"app_id":100067,"client_type":2,"password":"$password","source":2}"""
             val jsonMedia = "application/json; charset=utf-8".toMediaType()
             val regSig = CryptoUtils.hmacSha256Hex(regPayload)
             val effectiveGaSv = resolveGaSv(overrides)
             val effectiveCookie = overrides.customCookie.ifBlank { GarenaPacketCodec.DATADOME_SHARED_COOKIE }
 
-            fun postRegister(withCookie: Boolean): Triple<Boolean, Int, String> {
+            // [1/6] OAuth Guest Register: v2 endpoints (100067 + ffmconnect mirror, fresh session cookie / cookie-less / UA retry)
+            var uid: String? = null
+            var lastRegError = "guest:register unreachable"
+            var rateLimitedCount = 0
+            var totalV2Attempts = 0
+
+            fun postV2Register(targetUrl: String, withCookie: Boolean, reqUa: String): Triple<Boolean, Int, String> {
                 val builder = Request.Builder()
-                    .url(regUrl)
+                    .url(targetUrl)
                     .header("Connection", "Keep-Alive")
                     .header("Accept", "application/json")
-                    .header("User-Agent", ua)
+                    .header("Accept-Encoding", "gzip")
+                    .header("User-Agent", reqUa)
                     .header("Authorization", "Signature $regSig")
-                    .header("X-GA-SV", effectiveGaSv)
-                    .header("ReleaseVersion", ver.releaseVersion)
-                if (withCookie) {
+                if (withCookie && effectiveCookie.isNotBlank()) {
                     builder.header("Cookie", effectiveCookie)
                 }
                 return executeDirect(client, builder.post(regPayload.toRequestBody(jsonMedia)).build()) { resp ->
@@ -1469,75 +1736,204 @@ class GarenaAccountEngine(
                 }
             }
 
-            var (regOk, regCode, regBody) = postRegister(withCookie = true)
-            if (!regOk && (regCode == 403 || regCode == 400)) {
-                val retry = postRegister(withCookie = false)
-                regOk = retry.first
-                regCode = retry.second
-                regBody = retry.third
+            fun postLegacyCustomRegister(targetUrl: String, withCookie: Boolean): Triple<Boolean, Int, String> {
+                val form = FormBody.Builder()
+                    .add("app_id", "100067")
+                    .add("client_type", "2")
+                    .add("password", password)
+                    .add("source", "2")
+                    .build()
+                val builder = Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", DALVIK_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .header("Accept-Encoding", "gzip, deflate")
+                    .header("Connection", "close")
+                if (withCookie && effectiveCookie.isNotBlank()) {
+                    builder.header("Cookie", effectiveCookie)
+                }
+                return executeDirect(client, builder.post(form).build()) { resp ->
+                    Triple(resp.isSuccessful, resp.code, resp.body?.string().orEmpty())
+                }
             }
-            if (regCode == 429 || regCode == 503) {
+
+            val v2RegTargets = guestRegUrls.filter { it.contains("/api/v2/") }
+            val customNonV2Targets = guestRegUrls.filter { !it.contains("/api/v2/") }
+
+            for ((hostIdx, regUrl) in v2RegTargets.withIndex()) {
+                val attemptUa = if (hostIdx == 0) ua else buildOAuthUserAgent(reg, ver.remoteVersion, VaultRuntimeOverrides())
+                val cookieModes = if (effectiveCookie.isNotBlank()) listOf(true, false) else listOf(false)
+                for (sendCookie in cookieModes) {
+                    totalV2Attempts++
+                    val res = runCatching { postV2Register(regUrl, withCookie = sendCookie, reqUa = attemptUa) }
+                        .getOrElse { ex -> Triple(false, 0, ex.localizedMessage ?: "network error") }
+                    val (ok, code, body) = res
+                    if (code == 429 || code == 503) {
+                        rateLimitedCount++
+                        lastRegError = "guest:register HTTP $code"
+                        continue
+                    }
+                    if (code == 403) {
+                        // DataDome challenge: CookieJar saved any fresh Set-Cookie; retry once without static cookie
+                        lastRegError = "guest:register HTTP 403 (DataDome)"
+                        if (sendCookie) continue
+                        val freshRes = runCatching {
+                            postV2Register(regUrl, withCookie = false, reqUa = buildOAuthUserAgent(reg, ver.remoteVersion, VaultRuntimeOverrides()))
+                        }.getOrElse { Triple(false, 0, "network error") }
+                        if (freshRes.first) {
+                            val (parsedUid, parseErr) = parseGuestRegisterJson(freshRes.third)
+                            if (!parsedUid.isNullOrBlank()) {
+                                uid = parsedUid
+                                break
+                            }
+                            lastRegError = parseErr ?: lastRegError
+                        }
+                        continue
+                    }
+                    if (ok) {
+                        val (parsedUid, parseErr) = parseGuestRegisterJson(body)
+                        if (!parsedUid.isNullOrBlank()) {
+                            uid = parsedUid
+                            break
+                        }
+                        lastRegError = parseErr ?: "guest:register invalid response"
+                    } else {
+                        lastRegError = if (code > 0) "guest:register HTTP $code" else "guest:register network error"
+                    }
+                }
+                if (uid != null) break
+            }
+
+            if (uid == null && totalV2Attempts > 0 && rateLimitedCount >= totalV2Attempts) {
                 return null to "RATE_LIMIT"
             }
-            if (!regOk) {
-                return null to "guest:register HTTP $regCode"
+
+            if (uid == null && customNonV2Targets.isNotEmpty()) {
+                for (legacyRegUrl in customNonV2Targets) {
+                    for (sendCookie in listOf(false, true)) {
+                        val res = runCatching { postLegacyCustomRegister(legacyRegUrl, withCookie = sendCookie) }
+                            .getOrElse { ex -> Triple(false, 0, ex.localizedMessage ?: "network error") }
+                        val (ok, code, body) = res
+                        if (code == 429 || code == 503) return null to "RATE_LIMIT"
+                        if (ok) {
+                            val (parsedUid, parseErr) = parseGuestRegisterJson(body)
+                            if (!parsedUid.isNullOrBlank()) {
+                                uid = parsedUid
+                                break
+                            }
+                            lastRegError = parseErr ?: lastRegError
+                        } else if (code > 0 && code != 404) {
+                            lastRegError = "custom guest/register HTTP $code ($lastRegError)"
+                        }
+                    }
+                    if (uid != null) break
+                }
             }
 
-            val regObj = JSONObject(regBody)
-            if (regObj.optInt("code", 0) != 0) {
-                return null to "guest:register rejected (code=${regObj.optInt("code")})"
-            }
-            val uid = regObj.optJSONObject("data")?.optLong("uid", 0L)?.takeIf { it > 0L }?.toString()
-                ?: regObj.optString("uid").takeIf { it.isNotBlank() }
-                ?: return null to "guest:register empty uid"
-            val tokenDevId = deterministicTokenDeviceId(uid)
-            val loginAdId = deterministicAdDeviceId(uid)
+            val finalUid = uid ?: return null to lastRegError
+            val tokenDevId = deterministicTokenDeviceId(finalUid)
+            val loginAdId = deterministicAdDeviceId(finalUid)
 
-            // 2. Token Grant (02-uuid device_id + HMAC Signature + Cookie matching main.py lines 3948-3963)
+            // [2/6] Token Grant: v2 (100067 + ffmconnect mirror) + verified legacy Dalvik /oauth/guest/token/grant fallback
             val tokPayload =
-                """{"client_id":100067,"client_secret":"${CryptoUtils.HEX_KEY}","client_type":2,"device_id":"$tokenDevId","password":"$password","response_type":"token","uid":$uid}"""
+                """{"client_id":100067,"client_secret":"${CryptoUtils.HEX_KEY}","client_type":2,"device_id":"$tokenDevId","password":"$password","response_type":"token","uid":$finalUid}"""
             val tokSig = CryptoUtils.hmacSha256Hex(tokPayload)
-            val tokReq = Request.Builder()
-                .url(tokUrl)
-                .header("Connection", "Keep-Alive")
-                .header("Accept", "application/json")
-                .header("User-Agent", ua)
-                .header("Authorization", "Signature $tokSig")
-                .header("Cookie", effectiveCookie)
-                .header("X-GA-SV", effectiveGaSv)
-                .header("ReleaseVersion", ver.releaseVersion)
-                .post(tokPayload.toRequestBody(jsonMedia))
-                .build()
+            var accessToken = ""
+            var openId = ""
+            var lastTokErr: String? = "token:grant failed"
 
-            val tokenResult = executeDirect(client, tokReq) { resp ->
-                if (resp.code == 429 || resp.code == 503) {
-                    return@executeDirect Triple("", "", "RATE_LIMIT")
-                }
-                if (!resp.isSuccessful) {
-                    return@executeDirect Triple("", "", "token:grant HTTP ${resp.code}")
-                }
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                if (obj.optInt("code", 0) != 0) {
-                    return@executeDirect Triple("", "", "token:grant rejected (code=${obj.optInt("code")})")
-                }
-                val data = obj.optJSONObject("data") ?: obj
-                val at = data.optString("access_token")
-                val oid = data.optString("open_id")
-                if (at.isBlank() || oid.isBlank()) {
-                    return@executeDirect Triple("", "", "token:grant empty token")
-                }
-                Triple(at, oid, null as String?)
-            }
-            if (tokenResult.third != null) {
-                return null to tokenResult.third
-            }
-            val accessToken = tokenResult.first
-            val openId = tokenResult.second
+            val v2TokTargets = listOf(
+                v2TokPrimaryUrl,
+                v2TokDefaultUrl,
+                "https://100067.connect.garena.com/api/v2/oauth/guest/token:grant",
+                "https://ffmconnect.ppmainecoonghj.com/api/v2/oauth/guest/token:grant"
+            ).distinct()
+            for (tokUrl in v2TokTargets) {
+                val cookieModes = if (effectiveCookie.isNotBlank()) listOf(true, false) else listOf(false)
+                for (sendCookie in cookieModes) {
+                    val builder = Request.Builder()
+                        .url(tokUrl)
+                        .header("Connection", "Keep-Alive")
+                        .header("Accept", "application/json")
+                        .header("Accept-Encoding", "gzip")
+                        .header("User-Agent", ua)
+                        .header("Authorization", "Signature $tokSig")
+                    if (sendCookie && effectiveCookie.isNotBlank()) {
+                        builder.header("Cookie", effectiveCookie)
+                    }
+                    val attempt = runCatching {
+                        executeDirect(client, builder.post(tokPayload.toRequestBody(jsonMedia)).build()) { resp ->
+                            if (resp.code == 429 || resp.code == 503) {
+                                return@executeDirect Triple("", "", "RATE_LIMIT")
+                            }
+                            if (!resp.isSuccessful) {
+                                return@executeDirect Triple("", "", "token:grant HTTP ${resp.code}")
+                            }
+                            parseTokenGrantJson(resp.body?.string().orEmpty())
+                        }
+                    }.getOrElse { ex -> Triple("", "", ex.localizedMessage ?: "token:grant network error") }
 
-            // 3. MajorRegister with _MINI_FIELD_22 + application/octet-stream + _mini_major_headers (lines 3965-3978)
+                    if (attempt.third?.startsWith("BANNED:") == true) return null to attempt.third
+                    if (attempt.third == null && attempt.first.isNotBlank() && attempt.second.isNotBlank()) {
+                        accessToken = attempt.first
+                        openId = attempt.second
+                        lastTokErr = null
+                        break
+                    }
+                    lastTokErr = attempt.third
+                }
+                if (lastTokErr == null) break
+            }
+
+            if (lastTokErr != null) {
+                onLog("  ↻ [2/6 token:grant] Trying Dalvik /oauth/guest/token/grant fallback...", LogSeverity.INFO)
+                val form = FormBody.Builder()
+                    .add("uid", finalUid)
+                    .add("password", password)
+                    .add("response_type", "token")
+                    .add("client_type", "2")
+                    .add("client_secret", CryptoUtils.HEX_KEY)
+                    .add("client_id", "100067")
+                    .build()
+                val legacyReq = Request.Builder()
+                    .url(legacyTokUrl)
+                    .header("User-Agent", DALVIK_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .header("Accept-Encoding", "gzip, deflate")
+                    .header("Connection", "close")
+                    .post(form)
+                    .build()
+                val legacyAttempt = runCatching {
+                    executeDirect(client, legacyReq) { resp ->
+                        if (resp.code == 429 || resp.code == 503) {
+                            return@executeDirect Triple("", "", "RATE_LIMIT")
+                        }
+                        if (!resp.isSuccessful) {
+                            return@executeDirect Triple("", "", "legacy token/grant HTTP ${resp.code} ($lastTokErr)")
+                        }
+                        parseTokenGrantJson(resp.body?.string().orEmpty())
+                    }
+                }.getOrElse { ex -> Triple("", "", ex.localizedMessage ?: lastTokErr) }
+                if (legacyAttempt.third == "RATE_LIMIT") return null to "RATE_LIMIT"
+                if (legacyAttempt.third?.startsWith("BANNED:") == true) return null to legacyAttempt.third
+                if (legacyAttempt.third == null && legacyAttempt.first.isNotBlank() && legacyAttempt.second.isNotBlank()) {
+                    accessToken = legacyAttempt.first
+                    openId = legacyAttempt.second
+                    lastTokErr = null
+                } else {
+                    lastTokErr = legacyAttempt.third ?: lastTokErr
+                }
+            }
+
+            if (lastTokErr != null || accessToken.isBlank() || openId.isBlank()) {
+                return null to (lastTokErr ?: "token:grant failed")
+            }
+
+            // [3/6] MajorRegister with _MINI_FIELD_22 + nick candidate + multi-host fallback retries
             val langCode = if (reg == "BD") "bn" else if (reg == "IND") "hi" else "en"
             val octetMedia = "application/octet-stream".toMediaType()
-            val majorRegUrl = "${ver.majorBase}/MajorRegister"
+            val formOctMedia = "application/x-www-form-urlencoded".toMediaType()
+            val majorRegTargets = listOf(majorRegUrl, "https://loginbp.ppmainecoonghj.com/MajorRegister").distinct()
             var acceptedNick: String? = null
             var lastRegStatus = 0
 
@@ -1549,36 +1945,59 @@ class GarenaAccountEngine(
                     langCode = langCode,
                     gameVersion = ver.remoteVersion
                 )
-                val majorRegReq = Request.Builder()
-                    .url(majorRegUrl)
-                    .header("Accept", "*/*")
-                    .header("User-Agent", ua)
-                    .header("ReleaseVersion", ver.releaseVersion)
-                    .header("X-GA", "v1 1")
-                    .header("X-GA-SV", effectiveGaSv)
-                    .header("X-Unity-Version", overrides.unityVersion)
-                    .header("Authorization", "Bearer $accessToken")
-                    .post(encReg.toRequestBody(octetMedia))
-                    .build()
+                var hitDirty = false
+                for (targetUrl in majorRegTargets) {
+                    for (useUnityForm in listOf(false, true)) {
+                        val reqUa = if (useUnityForm) UNITY_PLAYER_UA else ua
+                        val media = if (useUnityForm) formOctMedia else octetMedia
+                        val majorRegReq = Request.Builder()
+                            .url(targetUrl)
+                            .header("Accept", "*/*")
+                            .header("Accept-Encoding", "deflate, gzip")
+                            .header("User-Agent", reqUa)
+                            .header("ReleaseVersion", ver.releaseVersion)
+                            .header("X-GA", "v1 1")
+                            .header("X-GA-SV", effectiveGaSv)
+                            .header("X-Unity-Version", overrides.unityVersion)
+                            .header("Authorization", "Bearer $accessToken")
+                            .post(encReg.toRequestBody(media))
+                            .build()
 
-                val (ok, code, errText) = executeDirect(client, majorRegReq) { resp ->
-                    Triple(resp.isSuccessful, resp.code, resp.body?.string().orEmpty())
+                        val (ok, code, errText) = runCatching {
+                            executeDirect(client, majorRegReq) { resp ->
+                                val raw = resp.body?.bytes() ?: ByteArray(0)
+                                Triple(resp.isSuccessful, resp.code, raw.toString(StandardCharsets.UTF_8))
+                            }
+                        }.getOrElse { Triple(false, 0, it.localizedMessage ?: "error") }
+                        lastRegStatus = code
+                        if (code == 429 || code == 503) {
+                            return null to "RATE_LIMIT"
+                        }
+                        if (ok) {
+                            acceptedNick = cand
+                            break
+                        }
+                        if (errText.contains("DIRTY_NAME", ignoreCase = true) || code == 400) {
+                            hitDirty = true
+                        }
+                    }
+                    if (acceptedNick != null) break
                 }
-                lastRegStatus = code
-                if (ok) {
-                    acceptedNick = cand
-                    break
-                }
-                if (!errText.contains("DIRTY_NAME", ignoreCase = true) && code != 400) {
-                    break
-                }
+                if (acceptedNick != null || !hitDirty) break
             }
 
             if (acceptedNick == null) {
                 return null to "MajorRegister HTTP $lastRegStatus"
             }
 
-            // 4. MajorLogin (+ ChooseRegion alias retry + 2nd MajorLogin matching main.py lines 3980-4021)
+            // [4/6] MajorLogin (+ ChooseRegion alias retry + 2nd MajorLogin matching main.py lines 3980-4021)
+            val regHardwareProfile = WorkspaceDataRepository.pickDiverseDeviceSpec(
+                seedKey = finalUid,
+                deviceId = loginAdId,
+                clientIp = clientIp,
+                preferredModel = if (reg == "IND") "SM-A155F" else "HONOR LGN-LX2"
+            )
+            val utcTimeStr = currentServerUtcString(client)
             val (encLogin, _) = GarenaPacketCodec.buildLoginAndDataPayloads(
                 accessToken = accessToken,
                 openId = openId,
@@ -1587,58 +2006,89 @@ class GarenaAccountEngine(
                 region = reg,
                 clientIp = clientIp,
                 deviceId = loginAdId,
-                vercfgSign = ver.vercfgSign
+                vercfgSign = ver.vercfgSign,
+                deviceProfile = regHardwareProfile,
+                serverTimeStrUtc = utcTimeStr
             )
-            val outcome1 = executeMajorLogin(
-                client = client,
-                url = "${ver.majorBase}/MajorLogin",
-                releaseVersion = ver.releaseVersion,
-                ua = ua,
-                accessToken = accessToken,
-                overrides = overrides,
-                payload = encLogin
-            )
-            if (outcome1.banReason != null) {
-                return null to "BANNED:${outcome1.banReason}"
-            }
-            var parsed = outcome1.parsed ?: return null to "MajorLogin HTTP ${outcome1.httpCode}"
-
-            if (parsed.url.isNullOrBlank()) {
-                val aliases = if (reg == "IND" || reg == "IN") listOf("IND", "IN") else listOf("BD")
-                var chosen = false
-                for (regTry in aliases) {
-                    val chooseReq = Request.Builder()
-                        .url("${ver.majorBase}/ChooseRegion")
-                        .header("Authorization", "Bearer ${parsed.jwt}")
-                        .header("ReleaseVersion", ver.releaseVersion)
-                        .header("User-Agent", ua)
-                        .header("X-GA", "v1 1")
-                        .header("X-GA-SV", effectiveGaSv)
-                        .header("X-Unity-Version", overrides.unityVersion)
-                        .post(GarenaPacketCodec.buildChooseRegionPayload(regTry).toRequestBody(octetMedia))
-                        .build()
-                    val code = runCatching { executeDirect(client, chooseReq) { it.code } }.getOrDefault(0)
-                    if (code == 200) {
-                        chosen = true
-                        break
-                    }
-                }
-                if (!chosen) {
-                    return null to "ChooseRegion failed"
-                }
-                runCatching { Thread.sleep(300L) }
-
-                val outcome2 = executeMajorLogin(
+            val majorLoginTargets = listOf(majorLoginUrl, "https://loginbp.ppmainecoonghj.com/MajorLogin").distinct()
+            var outcome1 = MajorLoginOutcome()
+            for (targetLoginUrl in majorLoginTargets) {
+                outcome1 = executeMajorLogin(
                     client = client,
-                    url = "${ver.majorBase}/MajorLogin",
+                    url = targetLoginUrl,
                     releaseVersion = ver.releaseVersion,
                     ua = ua,
                     accessToken = accessToken,
                     overrides = overrides,
                     payload = encLogin
                 )
-                if (outcome2.banReason != null) {
-                    return null to "BANNED:${outcome2.banReason}"
+                if (outcome1.banReason != null) {
+                    return null to "BANNED:${outcome1.banReason}"
+                }
+                if (outcome1.parsed != null) break
+                outcome1 = executeMajorLogin(
+                    client = client,
+                    url = targetLoginUrl,
+                    releaseVersion = ver.releaseVersion,
+                    ua = UNITY_PLAYER_UA,
+                    accessToken = accessToken,
+                    overrides = overrides,
+                    payload = encLogin,
+                    useFormContentType = true
+                )
+                if (outcome1.banReason != null) {
+                    return null to "BANNED:${outcome1.banReason}"
+                }
+                if (outcome1.parsed != null) break
+            }
+            var parsed = outcome1.parsed ?: return null to "MajorLogin HTTP ${outcome1.httpCode}"
+
+            if (parsed.url.isNullOrBlank()) {
+                val aliases = if (reg == "IND") listOf("IND", "IN") else listOf(reg)
+                val chooseTargets = listOf(chooseRegionUrl, "https://loginbp.ppmainecoonghj.com/ChooseRegion").distinct()
+                var chosen = false
+                for (chUrl in chooseTargets) {
+                    for (regTry in aliases) {
+                        val chooseReq = Request.Builder()
+                            .url(chUrl)
+                            .header("Accept", "*/*")
+                            .header("Accept-Encoding", "deflate, gzip")
+                            .header("Authorization", "Bearer ${parsed.jwt}")
+                            .header("ReleaseVersion", ver.releaseVersion)
+                            .header("User-Agent", ua)
+                            .header("X-GA", "v1 1")
+                            .header("X-GA-SV", effectiveGaSv)
+                            .header("X-Unity-Version", overrides.unityVersion)
+                            .post(GarenaPacketCodec.buildChooseRegionPayload(regTry).toRequestBody(octetMedia))
+                            .build()
+                        val code = runCatching { executeDirect(client, chooseReq) { it.code } }.getOrDefault(0)
+                        if (code == 200) {
+                            chosen = true
+                            break
+                        }
+                    }
+                    if (chosen) break
+                }
+                if (!chosen) {
+                    return null to "ChooseRegion failed"
+                }
+                runCatching { Thread.sleep(300L) }
+
+                var outcome2 = MajorLoginOutcome()
+                for (targetLoginUrl in majorLoginTargets) {
+                    outcome2 = executeMajorLogin(
+                        client = client,
+                        url = targetLoginUrl,
+                        releaseVersion = ver.releaseVersion,
+                        ua = ua,
+                        accessToken = accessToken,
+                        overrides = overrides,
+                        payload = encLogin
+                    )
+                    if (outcome2.banReason != null) {
+                        return null to "BANNED:${outcome2.banReason}"
+                    }
+                    if (outcome2.parsed != null) break
                 }
                 val p2 = outcome2.parsed ?: return null to "2nd MajorLogin failed"
                 parsed = p2.copy(
@@ -1650,47 +2100,73 @@ class GarenaAccountEngine(
                 )
             }
 
-            // 5. GetLoginData (same encLogin payload, NO ChooseNewbieChoice, exact main.py lines 4023-4056)
+            // [5/6] GetLoginData (multi-host fallback + graceful retention of MajorLogin UID/JWT)
             val rawSurl = parsed.url.orEmpty().trim()
             val normalizedSurl = when {
-                rawSurl.isBlank() -> if (reg == "IND") "https://clientbp.freefireind.in" else "https://clientbp.ppmainecoonghj.com"
+                rawSurl.isBlank() -> resolveClanUrlForRegion(reg)
                 rawSurl.startsWith("http://") || rawSurl.startsWith("https://") -> rawSurl
                 else -> "https://$rawSurl"
             }.trimEnd('/')
 
-            val loginData = executeGetLoginData(
-                client = client,
-                url = "$normalizedSurl/GetLoginData",
-                jwt = parsed.jwt,
-                releaseVersion = ver.releaseVersion,
-                ua = ua,
-                overrides = overrides,
-                payload = encLogin
-            ) ?: return null to "GetLoginData rejected"
+            val clientBaseCandidates = listOf(
+                normalizedSurl,
+                resolveClanUrlForRegion(reg),
+                resolveClanFallbackUrlForRegion(reg)
+            ).filter { it.startsWith("http") }.distinct()
 
-            val resolvedId = loginData.accountId
+            var loginData: GetLoginDataParsed? = null
+            var resolvedClientBase = normalizedSurl
+            for (candBase in clientBaseCandidates) {
+                val res = executeGetLoginData(
+                    client = client,
+                    url = "$candBase/GetLoginData",
+                    jwt = parsed.jwt,
+                    releaseVersion = ver.releaseVersion,
+                    ua = ua,
+                    overrides = overrides,
+                    payload = encLogin
+                )
+                if (res != null) {
+                    loginData = res
+                    resolvedClientBase = candBase
+                    break
+                }
+            }
+
+            val resolvedId = loginData?.accountId
                 ?: parsed.accountId
                 ?: extractAccountIdFromJwt(parsed.jwt)
+                ?: finalUid.toLongOrNull()
                 ?: return null to "Missing account_id"
 
-            // 6. Auto Homor, Auto Banner, Auto Bio & Auto Guild Join matching main.py lines 4057-4060 & 4287
-            if (overrides.enableHomorSkill && parsed.jwt.isNotBlank()) {
-                initHomorRoles(client, normalizedSurl, parsed.jwt, ver.releaseVersion, overrides)
-            }
-            if (overrides.enableAutoBanner && parsed.jwt.isNotBlank()) {
-                applyAutoBanner(client, normalizedSurl, parsed.jwt, ver.releaseVersion)
-            }
-            if (overrides.enableAutoBio && parsed.jwt.isNotBlank()) {
-                applyAutoBio(client, normalizedSurl, parsed.jwt, ver.releaseVersion, overrides)
+            if (loginData == null) {
+                onLog("  ⚠ [5/6 GetLoginData] Soft miss — keeping verified MajorLogin UID $resolvedId ($acceptedNick).", LogSeverity.WARNING)
             }
 
-            val finalNick = loginData.nickname ?: acceptedNick
-            val resolvedLevel = loginData.level ?: 2
-            val funcAddr = loginData.functionalAddr ?: if (reg == "IND") "202.181.78.200:39699" else "202.81.106.94:39699"
-            val infoAddr = loginData.informationalAddr ?: if (reg == "IND") "202.181.78.208:39801" else "202.81.106.13:39801"
+            // [6/6] Auto Homor, Auto Banner, Auto Bio (matching main.py Phase 1)
+            val hmOk = if (overrides.enableHomorSkill && parsed.jwt.isNotBlank()) {
+                initHomorRoles(client, resolvedClientBase, parsed.jwt, ver.releaseVersion, overrides)
+            } else {
+                false
+            }
+            val bnOk = if (overrides.enableAutoBanner && parsed.jwt.isNotBlank()) {
+                applyAutoBanner(client, resolvedClientBase, parsed.jwt, ver.releaseVersion)
+            } else {
+                false
+            }
+            val bioOk = if (overrides.enableAutoBio && parsed.jwt.isNotBlank()) {
+                applyAutoBio(client, resolvedClientBase, parsed.jwt, ver.releaseVersion, overrides)
+            } else {
+                false
+            }
 
-            var resultAccount = BotAccount(
-                uid = uid,
+            val finalNick = loginData?.nickname?.takeIf { it.isNotBlank() } ?: acceptedNick
+            val resolvedLevel = loginData?.level ?: 2
+            val funcAddr = loginData?.functionalAddr ?: if (reg == "IND") "202.181.78.200:39699" else "202.81.106.94:39699"
+            val infoAddr = loginData?.informationalAddr ?: if (reg == "IND") "202.181.78.208:39801" else "202.81.106.13:39801"
+
+            val resultAccount = BotAccount(
+                uid = finalUid,
                 password = password,
                 accountId = resolvedId.toString(),
                 name = finalNick,
@@ -1703,30 +2179,21 @@ class GarenaAccountEngine(
                 clanId = if (guildId.isBlank() || guildId == "0") "0" else guildId,
                 functionalAddr = funcAddr,
                 informationalAddr = infoAddr,
-                serverUrl = normalizedSurl,
+                serverUrl = resolvedClientBase,
                 accessToken = accessToken,
                 aesAkHex = parsed.aesKeyBytes?.let { CryptoUtils.bytesToHex(it) }.orEmpty(),
                 ivIHex = parsed.aesIvBytes?.let { CryptoUtils.bytesToHex(it) }.orEmpty(),
-                serverTime = parsed.serverTime ?: (System.currentTimeMillis() / 1000L),
+                serverTime = parsed.serverTime ?: (syncedNowMs() / 1000L),
                 bio = overrides.defaultBio,
                 sourceLabel = "LIVE-REG"
             )
 
-            if (guildId.isNotBlank() && guildId != "0") {
-                val directJoined = sendRequestJoinClan(client, normalizedSurl, parsed.jwt, guildId, ver.releaseVersion, overrides)
-                if (!directJoined && overrides.clanJoinApiUrl.isNotBlank()) {
-                    val apiJoined = joinClanViaFallbackApi(client, uid, password, guildId, reg, overrides)
-                    if (apiJoined) {
-                        // External join API logged in on another IP; refresh local session so local TCP/UDP uses a valid non-conflicting JWT
-                        runCatching { Thread.sleep(650L) }
-                        refreshExistingAccountSession(client, resultAccount, ver, overrides).first?.let {
-                            resultAccount = it
-                        }
-                    }
-                }
-            }
-
-            resultAccount to null
+            RegisteredGuestOutcome(
+                account = resultAccount,
+                bioOk = bioOk,
+                bannerOk = bnOk,
+                homorOk = hmOk
+            ) to null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1741,33 +2208,37 @@ class GarenaAccountEngine(
         ua: String,
         accessToken: String,
         overrides: VaultRuntimeOverrides,
-        payload: ByteArray
+        payload: ByteArray,
+        useFormContentType: Boolean = false
     ): MajorLoginOutcome {
-        val octetMedia = "application/octet-stream".toMediaType()
-        val authVal = if (accessToken.isNotBlank()) "Bearer $accessToken" else "Bearer"
-        val loginReq = Request.Builder()
+        val mediaType = (if (useFormContentType) "application/x-www-form-urlencoded" else "application/octet-stream").toMediaType()
+        val builder = Request.Builder()
             .url(url)
             .header("Accept", "*/*")
+            .header("Accept-Encoding", "deflate, gzip")
             .header("User-Agent", ua)
             .header("ReleaseVersion", releaseVersion)
             .header("X-GA", "v1 1")
             .header("X-GA-SV", resolveGaSv(overrides))
             .header("X-Unity-Version", overrides.unityVersion)
-            .header("Authorization", authVal)
-            .post(payload.toRequestBody(octetMedia))
-            .build()
-
-        return executeDirect(client, loginReq) { resp ->
-            val body = resp.body?.bytes() ?: ByteArray(0)
-            val ban = ProtoWireCodec.detectMajorLoginBan(body)
-            if (ban != null) {
-                return@executeDirect MajorLoginOutcome(parsed = null, banReason = ban, httpCode = resp.code)
-            }
-            if (!resp.isSuccessful || body.size <= 32) {
-                return@executeDirect MajorLoginOutcome(parsed = null, banReason = null, httpCode = resp.code)
-            }
-            MajorLoginOutcome(parsed = ProtoWireCodec.extractMajorLogin(body), banReason = null, httpCode = resp.code)
+        if (accessToken.isNotBlank()) {
+            builder.header("Authorization", "Bearer $accessToken")
         }
+        val loginReq = builder.post(payload.toRequestBody(mediaType)).build()
+
+        return runCatching {
+            executeDirect(client, loginReq) { resp ->
+                val body = resp.body?.bytes() ?: ByteArray(0)
+                val ban = ProtoWireCodec.detectMajorLoginBan(body)
+                if (ban != null) {
+                    return@executeDirect MajorLoginOutcome(parsed = null, banReason = ban, httpCode = resp.code)
+                }
+                if (!resp.isSuccessful || body.size <= 32) {
+                    return@executeDirect MajorLoginOutcome(parsed = null, banReason = null, httpCode = resp.code)
+                }
+                MajorLoginOutcome(parsed = ProtoWireCodec.extractMajorLogin(body), banReason = null, httpCode = resp.code)
+            }
+        }.getOrElse { MajorLoginOutcome(parsed = null, banReason = null, httpCode = 0) }
     }
 
     private fun executeGetLoginData(
@@ -1777,19 +2248,21 @@ class GarenaAccountEngine(
         releaseVersion: String,
         ua: String,
         overrides: VaultRuntimeOverrides,
-        payload: ByteArray
+        payload: ByteArray,
+        useFormContentType: Boolean = false
     ): GetLoginDataParsed? {
-        val octetMedia = "application/octet-stream".toMediaType()
+        val mediaType = (if (useFormContentType) "application/x-www-form-urlencoded" else "application/octet-stream").toMediaType()
         val req = Request.Builder()
             .url(url)
             .header("Accept", "*/*")
+            .header("Accept-Encoding", "deflate, gzip")
             .header("Authorization", "Bearer $jwt")
             .header("ReleaseVersion", releaseVersion)
             .header("User-Agent", ua)
             .header("X-GA", "v1 1")
             .header("X-GA-SV", resolveGaSv(overrides))
             .header("X-Unity-Version", overrides.unityVersion)
-            .post(payload.toRequestBody(octetMedia))
+            .post(payload.toRequestBody(mediaType))
             .build()
 
         return runCatching {
@@ -1817,6 +2290,7 @@ class GarenaAccountEngine(
                 .url("$cleanBase/ClaimAvatarProficiencyAward")
                 .header("Authorization", "Bearer $jwt")
                 .header("X-GA", "v1 1")
+                .header("Accept-Encoding", "deflate, gzip")
                 .header("ReleaseVersion", releaseVersion)
                 .header("User-Agent", ua)
                 .header("Accept", "*/*")
@@ -1831,6 +2305,7 @@ class GarenaAccountEngine(
                 .url("$cleanBase/ChooseHeadPic")
                 .header("Authorization", "Bearer $jwt")
                 .header("X-GA", "v1 1")
+                .header("Accept-Encoding", "deflate, gzip")
                 .header("ReleaseVersion", releaseVersion)
                 .header("User-Agent", ua)
                 .header("Accept", "*/*")
@@ -1860,6 +2335,7 @@ class GarenaAccountEngine(
                 .header("Authorization", "Bearer $jwt")
                 .header("X-GA", "v1 1")
                 .header("X-GA-SV", resolveGaSv(overrides))
+                .header("Accept-Encoding", "deflate, gzip")
                 .header("ReleaseVersion", releaseVersion)
                 .header("User-Agent", "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
                 .header("Accept", "*/*")
@@ -1877,55 +2353,95 @@ class GarenaAccountEngine(
         guildId: String,
         region: String,
         overrides: VaultRuntimeOverrides
-    ): Boolean {
-        val baseApi = overrides.clanJoinApiUrl.trim().takeIf { it.startsWith("http") } ?: return false
+    ): ExternalClanApiResult {
+        val baseApi = overrides.clanJoinApiUrl.trim().takeIf { it.startsWith("http") }
+            ?: return ExternalClanApiResult.DEAD_ENDPOINT
+        val apiClient = client.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
         repeat(3) { attempt ->
+            var deadEndpoint = false
             val ok = runCatching {
                 val url = "$baseApi?uid=${java.net.URLEncoder.encode(uid, "UTF-8")}" +
                     "&pass=${java.net.URLEncoder.encode(password, "UTF-8")}" +
                     "&clan_id=${java.net.URLEncoder.encode(guildId, "UTF-8")}" +
                     "&region=${java.net.URLEncoder.encode(region.uppercase(), "UTF-8")}"
                 val req = Request.Builder().url(url).get().build()
-                executeDirect(client, req) { resp ->
+                executeDirect(apiClient, req) { resp ->
+                    if (resp.code == 404 || resp.code == 410) {
+                        deadEndpoint = true
+                        return@executeDirect false
+                    }
                     if (!resp.isSuccessful) return@executeDirect false
                     val obj = JSONObject(resp.body?.string().orEmpty())
                     obj.optBoolean("success", false)
                 }
             }.getOrDefault(false)
-            if (ok) return true
+            if (deadEndpoint) return ExternalClanApiResult.DEAD_ENDPOINT
+            if (ok) return ExternalClanApiResult.JOINED
             if (attempt < 2) runCatching { Thread.sleep(1200L) }
         }
-        return false
+        return ExternalClanApiResult.FAILED
     }
 
+    /**
+     * Exact RequestJoinClan matching br_engine.py:2933-2980:
+     * Uses account serverUrl / JWT region -> _get_region_url + 2018.4.12f1 Unity headers.
+     */
     private fun sendRequestJoinClan(
         client: OkHttpClient,
-        clientBase: String,
         jwt: String,
+        fallbackRegion: String,
         guildId: String,
         releaseVersion: String,
-        overrides: VaultRuntimeOverrides
-    ): Boolean {
-        val gidNum = guildId.toLongOrNull() ?: return false
-        val targetUrl = if (clientBase.startsWith("http")) {
-            "${clientBase.trimEnd('/')}/RequestJoinClan"
-        } else {
-            overrides.urlJoinClan
+        overrides: VaultRuntimeOverrides,
+        serverUrl: String = ""
+    ): DirectClanJoinResult {
+        val gidNum = guildId.toLongOrNull() ?: return DirectClanJoinResult.FAILED
+        val jwtRegion = extractRegionFromJwt(jwt) ?: fallbackRegion
+        val overrideBase = overrides.urlJoinClan.substringBeforeLast("/RequestJoinClan").trimEnd('/')
+        val candidateBases = listOf(
+            serverUrl.trimEnd('/'),
+            resolveClanUrlForRegion(jwtRegion),
+            resolveClanFallbackUrlForRegion(jwtRegion),
+            overrideBase
+        ).filter { it.startsWith("http") }.distinct()
+
+        val payload = GarenaPacketCodec.buildRequestJoinClanPayload(gidNum)
+        val octMedia = "application/octet-stream".toMediaType()
+
+        for (baseUrl in candidateBases) {
+            val targetUrl = "$baseUrl/RequestJoinClan"
+            val res = runCatching {
+                val req = Request.Builder()
+                    .url(targetUrl)
+                    .header("Expect", "100-continue")
+                    .header("Authorization", "Bearer $jwt")
+                    .header("X-Unity-Version", "2018.4.12f1")
+                    .header("X-GA", "v1 1")
+                    .header("X-GA-SV", resolveGaSv(overrides))
+                    .header("ReleaseVersion", releaseVersion)
+                    .header("User-Agent", UNITY_PLAYER_UA)
+                    .header("Connection", "Keep-Alive")
+                    .header("Accept-Encoding", "gzip")
+                    .post(payload.toRequestBody(octMedia))
+                    .build()
+                executeDirect(client, req) { resp ->
+                    val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+                    val ban = ProtoWireCodec.detectMajorLoginBan(rawBytes)
+                    val text = rawBytes.toString(StandardCharsets.UTF_8)
+                    when {
+                        ban != null -> DirectClanJoinResult.BANNED
+                        resp.code == 200 -> DirectClanJoinResult.JOINED
+                        text.contains("ALREADY_IN", ignoreCase = true) -> DirectClanJoinResult.ALREADY_IN
+                        else -> DirectClanJoinResult.FAILED
+                    }
+                }
+            }.getOrDefault(DirectClanJoinResult.FAILED)
+            if (res != DirectClanJoinResult.FAILED) return res
         }
-        return runCatching {
-            val payload = GarenaPacketCodec.buildRequestJoinClanPayload(gidNum)
-            val octMedia = "application/octet-stream".toMediaType()
-            val req = Request.Builder()
-                .url(targetUrl)
-                .header("Authorization", "Bearer $jwt")
-                .header("X-Unity-Version", overrides.unityVersion)
-                .header("X-GA", "v1 1")
-                .header("ReleaseVersion", releaseVersion)
-                .header("User-Agent", "UnityPlayer/${overrides.unityVersion} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
-                .post(payload.toRequestBody(octMedia))
-                .build()
-            executeDirect(client, req) { it.isSuccessful }
-        }.getOrDefault(false)
+        return DirectClanJoinResult.FAILED
     }
 
     suspend fun executeHomorRoleSyncForVaultAccounts(
@@ -1942,10 +2458,7 @@ class GarenaAccountEngine(
         }
         var synced = 0
         accounts.forEach { acc ->
-            val baseUrl = acc.serverUrl.ifBlank {
-                if (acc.region.equals("IND", ignoreCase = true)) "https://clientbp.freefireind.in"
-                else "https://clientbp.ppmainecoonghj.com"
-            }
+            val baseUrl = acc.serverUrl.ifBlank { resolveClanUrlForRegion(acc.region) }
             val ok = initHomorRoles(
                 client = httpClient,
                 clientBase = baseUrl,
@@ -1979,6 +2492,7 @@ class GarenaAccountEngine(
                 .url("$cleanBase/GiveAccountNewbieRoles")
                 .header("Authorization", "Bearer $jwt")
                 .header("X-GA", "v1 1")
+                .header("Accept-Encoding", "deflate, gzip")
                 .header("ReleaseVersion", releaseVersion)
                 .header("User-Agent", ua)
                 .header("Accept", "*/*")
@@ -1995,6 +2509,7 @@ class GarenaAccountEngine(
                 .url("$cleanBase/SelectPresetLoadout")
                 .header("Authorization", "Bearer $jwt")
                 .header("X-GA", "v1 1")
+                .header("Accept-Encoding", "deflate, gzip")
                 .header("ReleaseVersion", releaseVersion)
                 .header("User-Agent", ua)
                 .header("Accept", "*/*")
@@ -2024,12 +2539,14 @@ class GarenaAccountEngine(
         return (baseMs + delta).coerceAtLeast(1500L)
     }
 
-    private fun buildUserAgent(region: String, remoteVer: String, overrides: VaultRuntimeOverrides): String {
+    private fun buildOAuthUserAgent(region: String, remoteVer: String, overrides: VaultRuntimeOverrides): String {
         if (overrides.customUserAgent.isNotBlank()) return overrides.customUserAgent
         val appVer = remoteVer.ifBlank { "1.134.14" }
-        return if (region.uppercase() in listOf("IND", "IN")) {
-            // Consistent with REGION_PROFILES["IND"] ("samsung SM-A155F", Android OS 14)
-            "GarenaMSDK/4.0.44(SM-A155F ;Android 14;hi;IND;app $appVer 2019118525;)"
+        val reg = region.uppercase()
+        return if (reg == "IND" || reg == "IN") {
+            val models = listOf("SM-A155F", "SM-S918B", "OnePlus 11", "Xiaomi 13 Pro")
+            val dev = models[random.nextInt(models.size)]
+            "GarenaMSDK/4.0.44($dev ;Android 14;hi;IND;app $appVer 2019118525;)"
         } else {
             "GarenaMSDK/4.0.44(HONOR LGN-LX2 ;Android 15;bn;BD;app $appVer 2019118525;)"
         }
@@ -2047,5 +2564,182 @@ class GarenaAccountEngine(
     private fun randomMixedAlphaNum(len: Int): String {
         val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         return buildString(len) { repeat(len) { append(chars[random.nextInt(chars.length)]) } }
+    }
+
+    companion object {
+        const val DALVIK_USER_AGENT =
+            "Dalvik/2.1.0 (Linux; U; Android 12; SM-G998B Build/SP1A.210812.016)"
+        const val UNITY_PLAYER_UA =
+            "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+
+        fun wrapAngleRad(angle: Double): Double {
+            val twoPi = 2.0 * Math.PI
+            return ((angle + Math.PI) % twoPi + twoPi) % twoPi - Math.PI
+        }
+
+        fun resolveGuestRegisterUrls(verApiBase: String, overrides: VaultRuntimeOverrides): List<String> {
+            val cleanBase = verApiBase.trimEnd('/').ifBlank { "https://100067.connect.garena.com" }
+            val defaultV2 = VaultRuntimeOverrides().urlGuestRegister
+            val v2FromBase = "$cleanBase/api/v2/oauth/guest:register"
+            val mirrorV2 = "https://ffmconnect.ppmainecoonghj.com/api/v2/oauth/guest:register"
+            return buildList {
+                if (overrides.urlGuestRegister.startsWith("http") &&
+                    overrides.urlGuestRegister != defaultV2 &&
+                    !overrides.urlGuestRegister.endsWith("/oauth/guest/register")
+                ) {
+                    add(overrides.urlGuestRegister.trimEnd('/'))
+                }
+                add(v2FromBase)
+                add(defaultV2)
+                add(mirrorV2)
+            }.distinct()
+        }
+
+        fun resolveTokenGrantUrls(verApiBase: String, overrides: VaultRuntimeOverrides): Triple<String, String, String> {
+            val cleanBase = verApiBase.trimEnd('/').ifBlank { "https://100067.connect.garena.com" }
+            val defaults = VaultRuntimeOverrides()
+            val v2FromBase = "$cleanBase/api/v2/oauth/guest/token:grant"
+            val primary = if (overrides.urlTokenGrant.startsWith("http") && overrides.urlTokenGrant != defaults.urlTokenGrant) {
+                overrides.urlTokenGrant.trimEnd('/')
+            } else {
+                v2FromBase
+            }
+            val legacy = overrides.urlTokenGrantLegacy.takeIf { it.startsWith("http") }
+                ?: "$cleanBase/oauth/guest/token/grant"
+            return Triple(primary, v2FromBase, legacy)
+        }
+
+        fun resolveMajorUrl(
+            verMajorBase: String,
+            overrideUrl: String,
+            defaultOverrideUrl: String,
+            endpointPath: String
+        ): String {
+            return if (overrideUrl.startsWith("http") && overrideUrl != defaultOverrideUrl) {
+                overrideUrl.trimEnd('/')
+            } else {
+                "${verMajorBase.trimEnd('/').ifBlank { "https://loginbp.ppmainecoonghj.com" }}/$endpointPath"
+            }
+        }
+
+        fun parseGuestRegisterJson(body: String): Pair<String?, String?> {
+            val trimmed = body.trim()
+            if (!trimmed.startsWith("{")) {
+                return null to "guest:register non-JSON response"
+            }
+            return runCatching {
+                val root = com.google.gson.JsonParser.parseString(trimmed)
+                if (!root.isJsonObject) return@runCatching null to "guest:register non-JSON response"
+                val obj = root.asJsonObject
+                val code = obj.get("code")?.takeIf { it.isJsonPrimitive }?.asInt
+                    ?: obj.get("errno")?.takeIf { it.isJsonPrimitive }?.asInt
+                    ?: 0
+                if (code != 0) {
+                    return null to "guest:register rejected (code=$code)"
+                }
+                val dataObj = obj.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
+                val dataUid = dataObj?.get("uid")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                val topUid = obj.get("uid")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                val uid = dataUid?.takeIf { it.isNotBlank() && it != "0" }
+                    ?: topUid?.takeIf { it.isNotBlank() && it != "0" }
+                if (uid.isNullOrBlank()) {
+                    null to "guest:register empty uid"
+                } else {
+                    uid to null
+                }
+            }.getOrElse { null to "guest:register parse error" }
+        }
+
+        fun parseTokenGrantJson(body: String): Triple<String, String, String?> {
+            val trimmed = body.trim()
+            if (!trimmed.startsWith("{")) {
+                return Triple("", "", "token:grant non-JSON response")
+            }
+            return runCatching {
+                val root = com.google.gson.JsonParser.parseString(trimmed)
+                if (!root.isJsonObject) return@runCatching Triple("", "", "token:grant non-JSON response")
+                val obj = root.asJsonObject
+                val code = obj.get("code")?.takeIf { it.isJsonPrimitive }?.asLong
+                    ?: obj.get("error_code")?.takeIf { it.isJsonPrimitive }?.asLong
+                    ?: obj.get("errno")?.takeIf { it.isJsonPrimitive }?.asLong
+                    ?: 0L
+                val msg = (
+                    obj.get("error_message")?.takeIf { it.isJsonPrimitive }?.asString
+                        ?: obj.get("msg")?.takeIf { it.isJsonPrimitive }?.asString
+                        ?: ""
+                    ).lowercase()
+                val banCodes = setOf(1013L, 1014L, 1015L, 10013L, 10014L, 10015L, 4026531857L)
+                val banWords = listOf("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted")
+                if (code in banCodes || banWords.any { msg.contains(it) }) {
+                    return Triple("", "", "BANNED:token:grant code=$code")
+                }
+                val data = obj.get("data")?.takeIf { it.isJsonObject }?.asJsonObject ?: obj
+                val at = (data.get("access_token")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: obj.get("access_token")?.takeIf { it.isJsonPrimitive }?.asString).orEmpty()
+                val oid = (data.get("open_id")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: obj.get("open_id")?.takeIf { it.isJsonPrimitive }?.asString).orEmpty()
+                if (at.isNotBlank() && oid.isNotBlank()) {
+                    return Triple(at, oid, null)
+                }
+                if (code != 0L) {
+                    return Triple("", "", "token:grant rejected (code=$code)")
+                }
+                Triple("", "", "token:grant empty token")
+            }.getOrElse { Triple("", "", "token:grant parse error") }
+        }
+
+        fun isJwtExpiredOrNearExpiry(jwt: String, bufferSec: Long = 120L): Boolean {
+            if (jwt.isBlank()) return true
+            return runCatching {
+                val part = jwt.split(".").getOrNull(1) ?: return@runCatching true
+                val padded = part + "=".repeat((4 - (part.length % 4)) % 4)
+                val decoded = try {
+                    Base64.decode(padded, Base64.URL_SAFE)
+                } catch (_: Throwable) {
+                    @Suppress("NewApi")
+                    java.util.Base64.getUrlDecoder().decode(padded)
+                }
+                val parsed = com.google.gson.JsonParser.parseString(String(decoded, StandardCharsets.UTF_8))
+                if (!parsed.isJsonObject) return@runCatching true
+                val exp = parsed.asJsonObject.get("exp")?.takeIf { it.isJsonPrimitive }?.asLong ?: return@runCatching false
+                exp <= (System.currentTimeMillis() / 1000L) + bufferSec
+            }.getOrDefault(false)
+        }
+
+        fun extractRegionFromJwt(jwt: String): String? {
+            return runCatching {
+                val part = jwt.split(".").getOrNull(1) ?: return@runCatching null
+                val padded = part + "=".repeat((4 - (part.length % 4)) % 4)
+                val decoded = try {
+                    Base64.decode(padded, Base64.URL_SAFE)
+                } catch (_: Throwable) {
+                    @Suppress("NewApi")
+                    java.util.Base64.getUrlDecoder().decode(padded)
+                }
+                val parsed = com.google.gson.JsonParser.parseString(String(decoded, StandardCharsets.UTF_8))
+                if (!parsed.isJsonObject) return@runCatching null
+                val json = parsed.asJsonObject
+                val lockReg = json.get("lock_region")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+                val notiReg = json.get("noti_region")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+                val reg = lockReg.ifBlank { notiReg }.uppercase()
+                reg.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        }
+
+        fun resolveClanUrlForRegion(region: String): String {
+            return when (region.trim().uppercase()) {
+                "IND", "IN" -> "https://client.ind.freefiremobile.com"
+                "BR", "US", "NA" -> "https://client.us.freefiremobile.com"
+                else -> "https://clientbp.ppmainecoonghj.com"
+            }
+        }
+
+        fun resolveClanFallbackUrlForRegion(region: String): String {
+            return when (region.trim().uppercase()) {
+                "IND", "IN" -> "https://clientbp.freefireind.in"
+                "BR", "US", "NA" -> "https://client.us.freefiremobile.com"
+                else -> "https://clientbp.ppmainecoonghj.com"
+            }
+        }
     }
 }

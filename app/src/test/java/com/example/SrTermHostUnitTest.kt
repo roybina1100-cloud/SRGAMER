@@ -10,13 +10,18 @@ import com.example.data.remote.RealtimeVaultSyncRepository
 import com.example.data.remote.RtdbEncryptedLicense
 import com.example.data.remote.RtdbEncryptedVaultModule
 import com.example.data.remote.TamperAlertRecord
+import com.example.data.remote.VaultAiInspector
+import com.example.engine.CommandProcessor
 import com.example.engine.CryptoUtils
+import com.example.engine.GarenaAccountEngine
 import com.example.engine.GarenaPacketCodec
 import com.example.engine.ProtoWireCodec
 import com.example.engine.ProxyManager
 import com.example.engine.TelegramBotEngine
 import com.example.engine.TelegramInlineButton
+import com.example.engine.VaultRuntimeOverrides
 import com.example.engine.VaultScriptRuntime
+import com.example.engine.WorkspaceDataRepository
 import com.example.engine.WorkspaceProvisioner
 import com.example.security.VaultCipher
 import com.google.gson.reflect.TypeToken
@@ -627,5 +632,386 @@ class SrTermHostUnitTest {
 
         val lease = BotFailoverLease(leaderShieldId = "SHIELD-C3FF0", leaderModel = "Pixel 9", expiresAtMs = 1712005000L, updatedAtMs = 1712001000L)
         assertEquals(lease, gson.fromJson(gson.toJson(lease), BotFailoverLease::class.java))
+    }
+
+    @Test
+    fun clanStateParsingHandlesArrayAndObjectFormats() {
+        val arrayParsed = WorkspaceDataRepository.parseClanStateJson("[\"19308563698\", \"19308563699\"]")
+        assertEquals(setOf("19308563698", "19308563699"), arrayParsed)
+
+        val objParsed = WorkspaceDataRepository.parseClanStateJson("{\"joined_uids\": [\"1001\", \"1002\"]}")
+        assertEquals(setOf("1001", "1002"), objParsed)
+
+        val mapParsed = WorkspaceDataRepository.parseClanStateJson("{\"2001\": true, \"2002\": false}")
+        assertEquals(setOf("2001"), mapParsed)
+
+        assertTrue(WorkspaceDataRepository.parseClanStateJson("").isEmpty())
+    }
+
+    @Test
+    fun clanEndpointResolutionAndJwtRegionExtractionMatchServerProfiles() {
+        assertEquals("https://client.ind.freefiremobile.com", GarenaAccountEngine.resolveClanUrlForRegion("IND"))
+        assertEquals("https://client.ind.freefiremobile.com", GarenaAccountEngine.resolveClanUrlForRegion("in"))
+        assertEquals("https://client.us.freefiremobile.com", GarenaAccountEngine.resolveClanUrlForRegion("BR"))
+        assertEquals("https://clientbp.ppmainecoonghj.com", GarenaAccountEngine.resolveClanUrlForRegion("BD"))
+
+        val headerB64 = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("{\"alg\":\"HS256\"}".toByteArray())
+        val payloadB64 = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("{\"account_id\":19308563698,\"lock_region\":\"IND\"}".toByteArray())
+        val fakeJwt = "$headerB64.$payloadB64.sig"
+        assertEquals("IND", GarenaAccountEngine.extractRegionFromJwt(fakeJwt))
+    }
+
+    @Test
+    fun pythonImportDetectionExcludesStdlibAndResolvesAliases() {
+        val script = """
+            import os, sys, json, time
+            import requests, urllib3
+            from Crypto.Cipher import AES
+            from google.protobuf import descriptor
+            from my_local_helper import run_task
+            import rich
+        """.trimIndent()
+        val detected = WorkspaceProvisioner.detectImportsFromPythonSource(
+            source = script,
+            localPyStems = setOf("my_local_helper")
+        )
+        assertTrue(detected.contains("requests"))
+        assertTrue(detected.contains("urllib3"))
+        assertTrue(detected.contains("pycryptodome"))
+        assertTrue(detected.contains("protobuf"))
+        assertTrue(detected.contains("rich"))
+        assertFalse(detected.contains("os"))
+        assertFalse(detected.contains("json"))
+        assertFalse(detected.contains("my_local_helper"))
+    }
+
+    @Test
+    fun vaultScriptRuntimeApplyBypassConfigTogglesSafePlayFlags() {
+        val base = VaultRuntimeOverrides(safePlayMode = false, bypassTimingJitter = false, bypassPacketJitter = false)
+        val armed = VaultScriptRuntime.applyBypassConfig(base, SandboxConfig(bypassEnabled = true))
+        assertTrue(armed.safePlayMode)
+        assertTrue(armed.bypassTimingJitter)
+        assertTrue(armed.bypassPacketJitter)
+        assertTrue(armed.bypassKaJitter)
+        assertTrue(armed.enableHttpPing)
+        assertTrue(armed.enableHomorSkill)
+
+        val disabled = VaultScriptRuntime.applyBypassConfig(armed, SandboxConfig(bypassEnabled = false))
+        assertFalse(disabled.safePlayMode)
+        assertFalse(disabled.bypassTimingJitter)
+        assertFalse(disabled.bypassPacketJitter)
+        assertFalse(disabled.bypassKaJitter)
+    }
+
+    @Test
+    fun vaultScriptRuntimeParsesMultilineMainPyCookieBioMakeNameAndFbBypass() {
+        val mainSource = """
+            _MINI_COOKIE = (
+                "datadome=alpha_part_"
+                "beta_part_99"
+            )
+            _MINI_AUTO_BIO = ""${'"'}
+            SR Line 1
+            SR Line 2
+            ""${'"'}
+            FB_BYPASS = True
+            FF_BYPASS = True
+
+            def _mini_make_name():
+                d = str(123456789)
+                return "VIPBOT" + d[:5]
+        """.trimIndent()
+
+        val overrides = VaultScriptRuntime.parseOverridesFromSources(mapOf("main.py" to mainSource))
+        assertEquals("datadome=alpha_part_beta_part_99", overrides.customCookie)
+        assertTrue(overrides.defaultBio.contains("SR Line 1"))
+        assertTrue(overrides.defaultBio.contains("SR Line 2"))
+        assertEquals("VIPBOT", overrides.nickPrefix)
+        assertEquals(5, overrides.nickDigitCount)
+        assertTrue(overrides.safePlayMode)
+
+        val disabledFf = VaultScriptRuntime.parseOverridesFromSources(mapOf("custom.py" to "FF_BYPASS = False\n"))
+        assertFalse(disabledFf.safePlayMode)
+    }
+
+    @Test
+    fun protoWireCodecSanitizesGarbageNicknameBytes() {
+        val garbageBytes = byteArrayOf(0x01, 0x02, 0xFF.toByte(), 0x7F, 0x05)
+        val garbageProto = ProtoWireCodec.encodeFields(
+            mapOf(
+                1 to 19308563698L,
+                4 to garbageBytes,
+                6 to 5,
+                14 to "127.0.0.1:30142"
+            )
+        )
+        val parsedGarbage = ProtoWireCodec.extractGetLoginData(garbageProto)
+        assertNull(parsedGarbage?.nickname)
+
+        val cleanProto = ProtoWireCodec.encodeFields(
+            mapOf(
+                1 to 19308563698L,
+                4 to "SR123456",
+                6 to 5,
+                14 to "127.0.0.1:30142"
+            )
+        )
+        val parsedClean = ProtoWireCodec.extractGetLoginData(cleanProto)
+        assertEquals("SR123456", parsedClean?.nickname)
+    }
+
+    @Test
+    fun vaultAiInspectorParsesJsonAndDistinguishesTransientFailures() {
+        val json = """
+            {
+              "howItWorks": "Installs requirements first, registers SR guest IDs with bio, then runs SafePlay guild join.",
+              "resolvedNickPrefix": "SR",
+              "resolvedBioSummary": "SR telegram...",
+              "requiredPackages": ["requests", "pycryptodome"],
+              "detectedIssues": ["Concurrent cross-IP join"],
+              "fixesApplied": ["Direct device-IP RequestJoinClan enabled"],
+              "recommendBypassOn": true,
+              "recommendedRegion": "ind",
+              "readyToStart": true
+            }
+        """.trimIndent()
+        val report = VaultAiInspector.parsePreflightReportJson(json, "gemini-4-hydrogen")
+        assertEquals("gemini-4-hydrogen", report.modelUsed)
+        assertEquals("SR", report.resolvedNickPrefix)
+        assertEquals(listOf("requests", "pycryptodome"), report.requiredPackages)
+        assertEquals("IND", report.recommendedRegion)
+        assertTrue(report.recommendBypassOn)
+        assertTrue(report.readyToStart)
+
+        assertTrue(VaultAiInspector.isTransientServerMessage("HTTP 429 Too Many Requests"))
+        assertTrue(VaultAiInspector.isTransientServerMessage("503 Service Unavailable"))
+        assertTrue(VaultAiInspector.isTransientServerMessage("504 Deadline Exceeded"))
+        assertFalse(VaultAiInspector.isTransientServerMessage("403 App Check token invalid"))
+        assertFalse(VaultAiInspector.isTransientServerMessage("HTTP 400 Invalid thinking level"))
+        assertFalse(VaultAiInspector.isTransientAiFailure(IllegalStateException("HTTP 429")))
+
+        val snippet = VaultAiInspector.extractScriptSummarySnippet(
+            "import requests\nx = 1\ndef _mini_make_name():\n    return \"SR\"\n"
+        )
+        assertTrue(snippet.contains("import requests"))
+        assertTrue(snippet.contains("def _mini_make_name"))
+    }
+
+    @Test
+    fun gsonNullSafeFactoryPreservesKotlinDefaultsOnExplicitNulls() {
+        val gson = RealtimeVaultSyncRepository.createConfiguredGson()
+        val policyJson = """
+            {
+              "vipOnlyMode": null,
+              "adminChatIds": null,
+              "keyPrefix": null,
+              "userAllowedDurationMinutes": null,
+              "maintenanceEnabled": true
+            }
+        """.trimIndent()
+        val policy = gson.fromJson(policyJson, AdminControlPolicy::class.java)
+        assertTrue(policy.vipOnlyMode)
+        assertEquals(emptyList<Long>(), policy.adminChatIds)
+        assertEquals("SR-GAMER", policy.keyPrefix)
+        assertEquals(1440L, policy.userAllowedDurationMinutes)
+        assertTrue(policy.maintenanceEnabled)
+
+        val licenseJson = """
+            {
+              "keyCode": null,
+              "maxDevices": null,
+              "revoked": null,
+              "durationMinutes": 360
+            }
+        """.trimIndent()
+        val license = gson.fromJson(licenseJson, RtdbEncryptedLicense::class.java)
+        assertEquals("", license.keyCode)
+        assertEquals(1, license.maxDevices)
+        assertFalse(license.revoked)
+        assertEquals(360L, license.durationMinutes)
+
+        // Ensure TypeToken.getParameterized works identically for R8-safe collections & maps
+        val listType = TypeToken.getParameterized(List::class.java, String::class.java).type
+        val mapType = TypeToken.getParameterized(Map::class.java, String::class.java, RtdbEncryptedLicense::class.java).type
+        val devices = gson.fromJson<List<String>>(gson.toJson(listOf("SHIELD-11111"), listType), listType)
+        assertEquals(listOf("SHIELD-11111"), devices)
+        val mapIn = mapOf("KEY1" to RtdbEncryptedLicense(keyCode = "KEY1", maxDevices = 2))
+        val mapOut: Map<String, RtdbEncryptedLicense> = gson.fromJson(gson.toJson(mapIn, mapType), mapType)
+        assertEquals(2, mapOut["KEY1"]?.maxDevices)
+    }
+
+    @Test
+    fun commandProcessorParsesFixAndPythonAutoloadFlags() {
+        val parsedMain = CommandProcessor.parseLaunchArgs(listOf("-u", "main.py", "--autoload", "--bypass"))
+        assertEquals("main.py", parsedMain.scriptName)
+        assertTrue(parsedMain.autoload)
+        assertEquals(true, parsedMain.bypassOverride)
+
+        val parsedPath = CommandProcessor.parseLaunchArgs(listOf("-B", "-O", "/vault/br_engine.py", "--no-bypass"))
+        assertEquals("br_engine.py", parsedPath.scriptName)
+        assertFalse(parsedPath.autoload)
+        assertEquals(false, parsedPath.bypassOverride)
+
+        val parsedShortAuto = CommandProcessor.parseLaunchArgs(listOf("-a"))
+        assertNull(parsedShortAuto.scriptName)
+        assertTrue(parsedShortAuto.autoload)
+        assertNull(parsedShortAuto.bypassOverride)
+    }
+
+    @Test
+    fun wrapAngleRadAndDeviceProfileLoginPayload() {
+        val wrappedNeg = GarenaAccountEngine.wrapAngleRad(-4.5)
+        val wrappedPos = GarenaAccountEngine.wrapAngleRad(4.5)
+        assertTrue(wrappedNeg in -Math.PI..Math.PI)
+        assertTrue(wrappedPos in -Math.PI..Math.PI)
+        assertEquals(0.0, GarenaAccountEngine.wrapAngleRad(0.0), 1e-9)
+
+        val profileG998B = WorkspaceDataRepository.pickDiverseDeviceSpec(
+            seedKey = "19308563698",
+            deviceId = "Google|dev-998",
+            clientIp = "103.145.210.10",
+            preferredModel = "SM-G998B"
+        )
+        assertEquals("SM-G998B", profileG998B.model)
+        assertEquals("Samsung", profileG998B.brand)
+
+        val profileA = WorkspaceDataRepository.pickDiverseDeviceSpec("uid_1001", "Google|a", "103.1.1.1")
+        val profileB = WorkspaceDataRepository.pickDiverseDeviceSpec("uid_1002", "Google|b", "103.1.1.2")
+        assertTrue(profileA.model.isNotBlank() && profileB.model.isNotBlank())
+
+        val (loginEnc, dataEnc) = GarenaPacketCodec.buildLoginAndDataPayloads(
+            accessToken = "acc_tok",
+            openId = "open_id_ind",
+            gameVersion = "1.134.14",
+            langCode = "en",
+            region = "IND",
+            clientIp = profileG998B.clientIp,
+            deviceId = profileG998B.uniqueDeviceId,
+            vercfgSign = "1.6168622e0868ddbd",
+            deviceProfile = profileG998B,
+            serverTimeStrUtc = "2026-12-12 08:00:00"
+        )
+        assertArrayEquals(loginEnc, dataEnc)
+        val fields = ProtoWireCodec.decodeRawFields(CryptoUtils.decryptAesCbc(loginEnc))
+        assertEquals("2026-12-12 08:00:00", String(fields[3] as ByteArray))
+        assertEquals(2400L, fields[12])
+        assertEquals(1080L, fields[13])
+        assertEquals("Samsung SM-G998B", String(fields[25] as ByteArray))
+    }
+
+    @Test
+    fun vaultCipherDecryptsNestedEncryptedBlobsAndEnc1Strings() {
+        val original = "PREFIX = \"SR_OK\"\nimport requests\n"
+        val enc1 = VaultCipher.encryptText(original)
+        assertTrue(enc1.startsWith("enc1:"))
+        val srvt1 = VaultCipher.encryptBytes(enc1.toByteArray(java.nio.charset.StandardCharsets.UTF_8))
+        val srvt2 = VaultCipher.encryptBytes(srvt1)
+
+        val (restoredBytes, wasEncrypted) = VaultCipher.decryptAnyToPlaintextBytes(srvt2)
+        assertTrue(wasEncrypted)
+        assertEquals(original, String(restoredBytes, java.nio.charset.StandardCharsets.UTF_8))
+
+        assertEquals("main.py", WorkspaceProvisioner.resolveImportedModuleName("main.py.enc", original))
+        assertEquals("accounts.json", WorkspaceProvisioner.resolveImportedModuleName("accounts.dat", "[{\"uid\":\"123\"}]"))
+        assertEquals("custom_mod.py", WorkspaceProvisioner.resolveImportedModuleName("custom_mod.srvt", "def run(): pass"))
+    }
+
+    @Test
+    fun vaultScriptRuntimeUnwrapsPythonEncryptedWrappersBeforeOverrideAndImportScan() {
+        val innerScript = """
+            import requests
+            from Crypto.Cipher import AES
+            _MINI_NAME_PREFIX = "DEC_"
+            GUILD_ID = 3057112074
+            SAFE_PLAY_MODE = True
+        """.trimIndent()
+
+        val deflater = java.util.zip.Deflater()
+        val inputBytes = innerScript.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+        deflater.setInput(inputBytes)
+        deflater.finish()
+        val compressedOut = ByteArrayOutputStream()
+        val buf = ByteArray(1024)
+        while (!deflater.finished()) {
+            val n = deflater.deflate(buf)
+            if (n > 0) compressedOut.write(buf, 0, n)
+        }
+        deflater.end()
+
+        val b64Payload = java.util.Base64.getEncoder().encodeToString(compressedOut.toByteArray())
+        val pyWrapped = "import zlib, base64\nexec(zlib.decompress(base64.b64decode('$b64Payload')))"
+        val doubleEncrypted = VaultCipher.encryptText(pyWrapped)
+
+        val (unwrapped, changed) = VaultScriptRuntime.unwrapPythonObfuscationIfAny(doubleEncrypted)
+        assertTrue(changed)
+        assertTrue(unwrapped.contains("_MINI_NAME_PREFIX = \"DEC_\""))
+
+        val overrides = VaultScriptRuntime.parseOverridesFromSources(mapOf("encrypted_mod.py" to doubleEncrypted))
+        assertEquals("DEC", overrides.nickPrefix)
+        assertEquals("3057112074", overrides.clanIdOverride)
+        assertTrue(overrides.safePlayMode)
+
+        val detectedDeps = WorkspaceProvisioner.detectImportsFromPythonSource(unwrapped)
+        assertTrue(detectedDeps.contains("requests"))
+        assertTrue(detectedDeps.contains("pycryptodome"))
+    }
+
+    @Test
+    fun garenaEngineGuestRegisterAndTokenHelpersHandleFallbacksCleanly() {
+        val customOverrides = VaultRuntimeOverrides(
+            urlGuestRegister = "https://custom.garena.test/api/v2/oauth/guest:register",
+            urlTokenGrant = "https://custom.garena.test/api/v2/oauth/guest/token:grant",
+            urlTokenGrantLegacy = "https://custom.garena.test/oauth/guest/token/grant",
+            urlMajorLogin = "https://custom.login.test/MajorLogin",
+            urlMajorRegister = "https://custom.login.test/MajorRegister"
+        )
+        val regUrls = GarenaAccountEngine.resolveGuestRegisterUrls("https://100067.connect.garena.com", customOverrides)
+        assertEquals("https://custom.garena.test/api/v2/oauth/guest:register", regUrls.first())
+        assertTrue(regUrls.contains("https://100067.connect.garena.com/api/v2/oauth/guest:register"))
+        assertTrue(regUrls.contains("https://ffmconnect.ppmainecoonghj.com/api/v2/oauth/guest:register"))
+        assertFalse(regUrls.contains("https://100067.connect.garena.com/oauth/guest/register"))
+
+        assertEquals("https://client.ind.freefiremobile.com", GarenaAccountEngine.resolveClanUrlForRegion("IND"))
+        assertEquals("https://clientbp.freefireind.in", GarenaAccountEngine.resolveClanFallbackUrlForRegion("IND"))
+        assertEquals("https://clientbp.ppmainecoonghj.com", GarenaAccountEngine.resolveClanUrlForRegion("BD"))
+
+        val (primaryTok, defaultTok, legacyTok) = GarenaAccountEngine.resolveTokenGrantUrls("https://100067.connect.garena.com", customOverrides)
+        assertEquals("https://custom.garena.test/api/v2/oauth/guest/token:grant", primaryTok)
+        assertEquals("https://100067.connect.garena.com/api/v2/oauth/guest/token:grant", defaultTok)
+        assertEquals("https://custom.garena.test/oauth/guest/token/grant", legacyTok)
+
+        val resolvedMajor = GarenaAccountEngine.resolveMajorUrl(
+            verMajorBase = "https://loginbp.ppmainecoonghj.com",
+            overrideUrl = customOverrides.urlMajorRegister,
+            defaultOverrideUrl = VaultRuntimeOverrides().urlMajorRegister,
+            endpointPath = "MajorRegister"
+        )
+        assertEquals("https://custom.login.test/MajorRegister", resolvedMajor)
+
+        val defaultMajor = GarenaAccountEngine.resolveMajorUrl(
+            verMajorBase = "https://ver.login.example",
+            overrideUrl = VaultRuntimeOverrides().urlMajorLogin,
+            defaultOverrideUrl = VaultRuntimeOverrides().urlMajorLogin,
+            endpointPath = "MajorLogin"
+        )
+        assertEquals("https://ver.login.example/MajorLogin", defaultMajor)
+
+        val (okUid, okErr) = GarenaAccountEngine.parseGuestRegisterJson("""{"code":0,"data":{"uid":19308563698}}""")
+        assertEquals("19308563698", okUid)
+        assertNull(okErr)
+
+        val (htmlUid, htmlErr) = GarenaAccountEngine.parseGuestRegisterJson("<html>Blocked by DataDome</html>")
+        assertNull(htmlUid)
+        assertTrue(htmlErr?.contains("non-JSON") == true)
+
+        val (at, oid, tokErr) = GarenaAccountEngine.parseTokenGrantJson("""{"code":0,"data":{"access_token":"tok_abc","open_id":"oid_xyz"}}""")
+        assertEquals("tok_abc", at)
+        assertEquals("oid_xyz", oid)
+        assertNull(tokErr)
+
+        val (_, _, banErr) = GarenaAccountEngine.parseTokenGrantJson("""{"error_code":1014,"error_message":"Account banned"}""")
+        assertTrue(banErr?.startsWith("BANNED:") == true)
     }
 }

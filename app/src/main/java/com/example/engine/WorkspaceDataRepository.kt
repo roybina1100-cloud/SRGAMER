@@ -1,5 +1,6 @@
 package com.example.engine
 
+import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -43,6 +44,28 @@ data class GlorySnapshot(
     val totalGlory: Long,
     val updatedAt: String
 )
+
+data class DeviceProfile(
+    val uniqueDeviceId: String,
+    val clientIp: String,
+    val brand: String,
+    val model: String,
+    val gpuRenderer: String,
+    val gpuVersion: String,
+    val systemSoftware: String,
+    val screenWidth: Int,
+    val screenHeight: Int,
+    val screenDpi: String,
+    val memoryMb: Int,
+    val processorDetails: String
+) {
+    val fullModelName: String
+        get() = if (brand.isBlank() || model.lowercase().startsWith(brand.lowercase())) {
+            model.trim()
+        } else {
+            "${brand.trim()} ${model.trim()}"
+        }
+}
 
 private data class CachedTokenEntry(
     val functionalAddr: String = "",
@@ -216,21 +239,307 @@ class WorkspaceDataRepository(private val provisioner: WorkspaceProvisioner) {
         }
     }
 
-    suspend fun saveDeviceEntry(uid: String, deviceId: String, clientIp: String, model: String): Unit = withContext(Dispatchers.IO) {
+    suspend fun loadDeviceProfile(uid: String): DeviceProfile? = withContext(Dispatchers.IO) {
+        val raw = provisioner.readWorkspaceFile("devices.json") ?: return@withContext null
+        runCatching {
+            val root = JSONObject(raw)
+            val entry = root.optJSONObject(uid) ?: return@withContext null
+            val model = entry.optString("model").trim()
+            val devId = entry.optString("unique_device_id").trim()
+            if (model.isEmpty() || devId.isEmpty()) return@withContext null
+            val brand = entry.optString("brand", model.substringBefore(" "))
+            val sw = entry.optInt("screen_width", 2400).coerceAtLeast(720)
+            val sh = entry.optInt("screen_height", 1080).coerceAtLeast(720)
+            DeviceProfile(
+                uniqueDeviceId = devId,
+                clientIp = entry.optString("client_ip", ""),
+                brand = brand,
+                model = model,
+                gpuRenderer = entry.optString("gpu_renderer", "Adreno (TM) 660"),
+                gpuVersion = entry.optString("gpu_version", "OpenGL ES 3.2 v1.r38p1"),
+                systemSoftware = entry.optString("system_software", "Android OS 13 / API-33 (TP1A.220624.014)"),
+                screenWidth = maxOf(sw, sh),
+                screenHeight = minOf(sw, sh),
+                screenDpi = entry.optString("screen_dpi", "400"),
+                memoryMb = entry.optInt("memory", 5602),
+                processorDetails = entry.optString("processor_details", "ARM64 FP ASIMD AES | 2840 | 8")
+            )
+        }.getOrNull()
+    }
+
+    suspend fun saveDeviceEntry(uid: String, profile: DeviceProfile): Unit = withContext(Dispatchers.IO) {
         runCatching {
             val raw = provisioner.readWorkspaceFile("devices.json")
             val root = if (!raw.isNullOrBlank()) JSONObject(raw) else JSONObject()
-            val brand = model.substringBefore(" ").ifBlank { "Xiaomi" }
             val entry = JSONObject().apply {
-                put("unique_device_id", deviceId)
-                put("client_ip", clientIp)
-                put("brand", brand)
-                put("model", model)
-                put("gpu_renderer", "Adreno (TM) 618")
-                put("system_software", "Android OS 13 / API-33 (TP1A.220624.014)")
+                put("unique_device_id", profile.uniqueDeviceId)
+                put("client_ip", profile.clientIp)
+                put("brand", profile.brand)
+                put("model", profile.model)
+                put("gpu_renderer", profile.gpuRenderer)
+                put("gpu_version", profile.gpuVersion)
+                put("system_software", profile.systemSoftware)
+                put("screen_width", profile.screenWidth)
+                put("screen_height", profile.screenHeight)
+                put("screen_dpi", profile.screenDpi)
+                put("memory", profile.memoryMb)
+                put("processor_details", profile.processorDetails)
             }
             root.put(uid, entry)
             provisioner.writeWorkspaceFile("devices.json", root.toString(2))
+        }
+    }
+
+    suspend fun saveDeviceEntry(uid: String, deviceId: String, clientIp: String, model: String) {
+        saveDeviceEntry(
+            uid = uid,
+            profile = pickDiverseDeviceSpec(
+                seedKey = uid,
+                deviceId = deviceId,
+                clientIp = clientIp,
+                preferredModel = model
+            )
+        )
+    }
+
+    suspend fun clearExpiredOrCorruptTokenCache(): Int = withContext(Dispatchers.IO) {
+        val raw = provisioner.readWorkspaceFile("token_cache.json") ?: return@withContext 0
+        runCatching {
+            val root = JSONObject(raw)
+            val kept = JSONObject()
+            var removed = 0
+            val nowSec = System.currentTimeMillis() / 1000L
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val uid = keys.next()
+                val entry = root.optJSONObject(uid)
+                val jwt = entry?.optString("token", entry.optString("jwt_token", "")).orEmpty()
+                val exp = extractJwtExpiryEpoch(jwt)
+                val valid = entry != null && jwt.isNotBlank() && (exp == null || exp > nowSec + 60L)
+                if (valid) {
+                    kept.put(uid, entry)
+                } else {
+                    removed++
+                }
+            }
+            if (removed > 0) {
+                provisioner.writeWorkspaceFile("token_cache.json", kept.toString(2))
+            }
+            removed
+        }.getOrElse {
+            provisioner.writeWorkspaceFile("token_cache.json", "{}")
+            1
+        }
+    }
+
+    suspend fun loadJoinedClanUids(): Set<String> = withContext(Dispatchers.IO) {
+        parseClanStateJson(provisioner.readWorkspaceFile("clan_state.json").orEmpty())
+    }
+
+    suspend fun markClanJoined(vararg uids: String): Set<String> = withContext(Dispatchers.IO) {
+        val cleaned = uids.map { it.trim() }.filter { it.isNotEmpty() }
+        val existing = parseClanStateJson(provisioner.readWorkspaceFile("clan_state.json").orEmpty()).toMutableSet()
+        if (cleaned.isNotEmpty()) {
+            existing.addAll(cleaned)
+            val arr = JSONArray()
+            existing.sorted().forEach { arr.put(it) }
+            provisioner.writeWorkspaceFile("clan_state.json", arr.toString(2))
+        }
+        existing
+    }
+
+    companion object {
+        private data class HardwarePreset(
+            val brand: String,
+            val model: String,
+            val gpuRenderer: String,
+            val gpuVersion: String,
+            val systemSoftware: String,
+            val screenWidth: Int,
+            val screenHeight: Int,
+            val screenDpi: String,
+            val memoryMb: Int,
+            val processorDetails: String
+        )
+
+        private val DIVERSE_HARDWARE_PRESETS = listOf(
+            HardwarePreset(
+                brand = "samsung",
+                model = "SM-A155F",
+                gpuRenderer = "Mali-G57 MC2",
+                gpuVersion = "OpenGL ES 3.2 v1.r38p1",
+                systemSoftware = "Android OS 14 / API-34 (UP1A.231005.007/E156BXXS6AYD4)",
+                screenWidth = 2340,
+                screenHeight = 1080,
+                screenDpi = "295",
+                memoryMb = 5586,
+                processorDetails = "ARM64 FP ASIMD AES | 2200 | 8"
+            ),
+            HardwarePreset(
+                brand = "Samsung",
+                model = "SM-G998B",
+                gpuRenderer = "Adreno (TM) 660",
+                gpuVersion = "OpenGL ES 3.2 V@0615.98",
+                systemSoftware = "Android OS 12 / API-31 (SP1A.210812.016)",
+                screenWidth = 2400,
+                screenHeight = 1080,
+                screenDpi = "400",
+                memoryMb = 5602,
+                processorDetails = "ARM64 FP ASIMD AES | 2840 | 8"
+            ),
+            HardwarePreset(
+                brand = "Xiaomi",
+                model = "2201122G",
+                gpuRenderer = "Adreno (TM) 730",
+                gpuVersion = "OpenGL ES 3.2 V@0615.98",
+                systemSoftware = "Android OS 13 / API-33 (TKQ1.220829.002)",
+                screenWidth = 2400,
+                screenHeight = 1080,
+                screenDpi = "400",
+                memoryMb = 6144,
+                processorDetails = "ARM64 FP ASIMD AES | 3000 | 8"
+            ),
+            HardwarePreset(
+                brand = "Realme",
+                model = "RMX3700",
+                gpuRenderer = "Mali-G710",
+                gpuVersion = "OpenGL ES 3.2 v1.r38p1",
+                systemSoftware = "Android OS 14 / API-34 (UP1A.231005.007)",
+                screenWidth = 2412,
+                screenHeight = 1080,
+                screenDpi = "394",
+                memoryMb = 5800,
+                processorDetails = "ARM64 FP ASIMD AES | 2850 | 8"
+            ),
+            HardwarePreset(
+                brand = "OnePlus",
+                model = "CPH2451",
+                gpuRenderer = "Adreno (TM) 740",
+                gpuVersion = "OpenGL ES 3.2 V@0702.0",
+                systemSoftware = "Android OS 13 / API-33 (TP1A.220905.001)",
+                screenWidth = 2340,
+                screenHeight = 1080,
+                screenDpi = "410",
+                memoryMb = 6400,
+                processorDetails = "ARM64 FP ASIMD AES | 3100 | 8"
+            ),
+            HardwarePreset(
+                brand = "Vivo",
+                model = "V2203",
+                gpuRenderer = "Mali-G710",
+                gpuVersion = "OpenGL ES 3.2 v1.r38p1",
+                systemSoftware = "Android OS 12 / API-31 (SP1A.210812.003)",
+                screenWidth = 2376,
+                screenHeight = 1080,
+                screenDpi = "398",
+                memoryMb = 5500,
+                processorDetails = "ARM64 FP ASIMD AES | 2800 | 8"
+            ),
+            HardwarePreset(
+                brand = "Poco",
+                model = "M2102J20SG",
+                gpuRenderer = "Adreno (TM) 660",
+                gpuVersion = "OpenGL ES 3.2 V@0615.98",
+                systemSoftware = "Android OS 13 / API-33 (TKQ1.221013.002)",
+                screenWidth = 2400,
+                screenHeight = 1080,
+                screenDpi = "395",
+                memoryMb = 5602,
+                processorDetails = "ARM64 FP ASIMD AES | 2960 | 8"
+            ),
+            HardwarePreset(
+                brand = "HONOR",
+                model = "LGN-LX2",
+                gpuRenderer = "Adreno (TM) 610",
+                gpuVersion = "OpenGL ES 3.2 V@0615.98 (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)",
+                systemSoftware = "Android OS 15 / API-35 (HONORLGN-L42/9.0.0.226C636E10R2P2)",
+                screenWidth = 1610,
+                screenHeight = 720,
+                screenDpi = "272",
+                memoryMb = 7659,
+                processorDetails = "ARM64 FP ASIMD AES | 5606 | 8"
+            )
+        )
+
+        fun pickDiverseDeviceSpec(
+            seedKey: String,
+            deviceId: String,
+            clientIp: String,
+            preferredModel: String? = null
+        ): DeviceProfile {
+            val cleanedPref = preferredModel?.trim().orEmpty()
+            val preset = if (cleanedPref.isNotEmpty()) {
+                DIVERSE_HARDWARE_PRESETS.firstOrNull {
+                    cleanedPref.contains(it.model, ignoreCase = true)
+                }
+            } else {
+                null
+            } ?: DIVERSE_HARDWARE_PRESETS[kotlin.math.abs(seedKey.hashCode()) % DIVERSE_HARDWARE_PRESETS.size]
+
+            return DeviceProfile(
+                uniqueDeviceId = deviceId,
+                clientIp = clientIp,
+                brand = preset.brand,
+                model = preset.model,
+                gpuRenderer = preset.gpuRenderer,
+                gpuVersion = preset.gpuVersion,
+                systemSoftware = preset.systemSoftware,
+                screenWidth = preset.screenWidth,
+                screenHeight = preset.screenHeight,
+                screenDpi = preset.screenDpi,
+                memoryMb = preset.memoryMb,
+                processorDetails = preset.processorDetails
+            )
+        }
+
+        private fun extractJwtExpiryEpoch(jwt: String): Long? {
+            if (jwt.isBlank()) return null
+            return runCatching {
+                val part = jwt.split(".").getOrNull(1) ?: return@runCatching null
+                val padded = part + "=".repeat((4 - (part.length % 4)) % 4)
+                val decoded = java.util.Base64.getUrlDecoder().decode(padded)
+                val obj = JSONObject(String(decoded, java.nio.charset.StandardCharsets.UTF_8))
+                obj.optLong("exp", 0L).takeIf { it > 0L }
+            }.getOrNull()
+        }
+
+        fun parseClanStateJson(raw: String): Set<String> {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return emptySet()
+            return runCatching {
+                val parsed = JsonParser.parseString(trimmed)
+                when {
+                    parsed.isJsonArray -> buildSet {
+                        parsed.asJsonArray.forEach { elem ->
+                            if (elem.isJsonPrimitive) {
+                                val v = elem.asString.trim()
+                                if (v.isNotEmpty()) add(v)
+                            }
+                        }
+                    }
+                    parsed.isJsonObject -> {
+                        val obj = parsed.asJsonObject
+                        val uidsArr = (obj.get("joined_uids") ?: obj.get("uids"))?.takeIf { it.isJsonArray }?.asJsonArray
+                        buildSet {
+                            if (uidsArr != null) {
+                                uidsArr.forEach { elem ->
+                                    if (elem.isJsonPrimitive) {
+                                        val v = elem.asString.trim()
+                                        if (v.isNotEmpty()) add(v)
+                                    }
+                                }
+                            } else {
+                                obj.entrySet().forEach { (k, v) ->
+                                    val key = k.trim()
+                                    val enabled = v.isJsonPrimitive && (!v.asJsonPrimitive.isBoolean || v.asBoolean)
+                                    if (key.isNotEmpty() && enabled) add(key)
+                                }
+                            }
+                        }
+                    }
+                    else -> emptySet()
+                }
+            }.getOrDefault(emptySet())
         }
     }
 
